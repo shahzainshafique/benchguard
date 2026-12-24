@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bench,
+  scale,
+  fitGrowth,
+  bigO,
+  formatChange,
   run,
   reset,
   computeStats,
@@ -204,7 +208,7 @@ test("summaryMarkdown: a regression gets a red headline and a table row", () => 
   const md = summaryMarkdown([row("regressed", 100_000, 1_100_000)], 0.25, "bench/cart.bench.mjs");
   assert.match(md, /### 🔴 benchguard: bench\/cart\.bench\.mjs/);
   assert.match(md, /1 benchmark\(s\) got more than 25% slower/);
-  assert.match(md, /\| priceCart \| 100\.00 µs \| 1\.10 ms \| \+1000\.0% \| 🔴 slower \|/);
+  assert.match(md, /\| priceCart \| 100\.00 µs \| 1\.10 ms \| 11\.0x slower \| 🔴 slower \|/);
 });
 
 test("summaryMarkdown: no regressions gets a green headline", () => {
@@ -216,4 +220,117 @@ test("summaryMarkdown: no regressions gets a green headline", () => {
 test("summaryMarkdown: a pipe in a benchmark name can't break the table", () => {
   const md = summaryMarkdown([{ ...row("ok", 1, 1), name: "a | b" }], 0.1, "x");
   assert.match(md, /\| a \\| b \|/);
+});
+
+// --- machine-speed adjustment ---
+
+const st = (median: number, extra: Partial<Stats> = {}): Stats => ({
+  median, mean: median, min: median, stddev: 0, moe: 0, rme: 1, samples: 20, batch: 1, ...extra,
+});
+
+test("compareOne: a machine running at half speed is not a regression", () => {
+  // Same code, but every timing (yours and the reference) doubled.
+  const base = st(100, { ref: 50, norm: 2, normRme: 1 });
+  const cur = st(200, { ref: 100, norm: 2, normRme: 1 });
+  const c = compareOne("x", base, cur, 0.1);
+  assert.equal(c.status, "ok");
+  assert.equal(c.delta, 0);
+  assert.equal(c.machine, 2);
+});
+
+test("compareOne: real slowdowns still show through the adjustment", () => {
+  const base = st(100, { ref: 50, norm: 2, normRme: 1 });
+  const cur = st(600, { ref: 100, norm: 6, normRme: 1 }); // 3x slower code on a 2x slower machine
+  const c = compareOne("x", base, cur, 0.1);
+  assert.equal(c.status, "regressed");
+  assert.ok(Math.abs(c.delta! - 2) < 1e-9);
+});
+
+test("compareOne: baselines without reference numbers compare raw times", () => {
+  const c = compareOne("x", st(100), st(200, { ref: 50, norm: 4, normRme: 1 }), 0.1);
+  assert.equal(c.delta, 1);
+  assert.equal(c.machine, undefined);
+});
+
+// --- growth (scale) ---
+
+test("fitGrowth: recovers the exponent of n and n²", () => {
+  const sizes = [100, 200, 400, 800];
+  const lin = fitGrowth(sizes.map((n) => ({ n, t: 3 * n })));
+  const quad = fitGrowth(sizes.map((n) => ({ n, t: 0.01 * n * n })));
+  assert.ok(Math.abs(lin.exponent - 1) < 1e-9 && lin.r2 > 0.999);
+  assert.ok(Math.abs(quad.exponent - 2) < 1e-9 && quad.r2 > 0.999);
+});
+
+test("bigO: names exponents, n log n reads as O(n)", () => {
+  assert.equal(bigO(0.05), "O(1)");
+  assert.equal(bigO(1.1), "O(n)");
+  assert.equal(bigO(2.02), "O(n²)");
+  assert.equal(bigO(2.9), "O(n³)");
+});
+
+test("compareOne: O(n) to O(n²) fails even when it's barely slower at test sizes", () => {
+  const g = (exponent: number) => ({ sizes: [100, 200, 400, 800], exponent, r2: 0.99 });
+  const c = compareOne("x", st(100, { growth: g(1) }), st(105, { growth: g(2) }), 0.1);
+  assert.equal(c.status, "regressed");
+  assert.equal(c.reason, "growth");
+  assert.equal(c.growthBefore, "O(n)");
+  assert.equal(c.growthAfter, "O(n²)");
+  assert.ok(Math.abs(c.at10x! - 10.5) < 1e-9);
+  const md = summaryMarkdown([c], 0.1, "x");
+  assert.match(md, /went from O\(n\) to O\(n²\)/);
+  assert.match(md, /~11x slower/);
+});
+
+test("compareOne: a messy growth fit never fails the build on its own", () => {
+  const g = (exponent: number, r2: number) => ({ sizes: [100, 200, 400], exponent, r2 });
+  const c = compareOne("x", st(100, { growth: g(1, 0.99) }), st(102, { growth: g(2, 0.5) }), 0.1);
+  assert.equal(c.status, "ok");
+});
+
+test("scale: measures a real linear and a real quadratic function", async () => {
+  const sum = (a: number[]) => { let s = 0; for (const x of a) s += x; return s; };
+  const pairs = (a: number[]) => { let s = 0; for (const x of a) for (const y of a) s += x ^ y; return s; };
+  const path = join(mkdtempSync(join(tmpdir(), "benchguard-")), "baseline.json");
+  reset();
+  const sizes = [200, 400, 800, 1600];
+  scale("sum", (n) => { const a = Array.from({ length: n * 50 }, (_, i) => i); return () => sum(a); }, { sizes });
+  scale("pairs", (n) => { const a = Array.from({ length: n }, (_, i) => i); return () => pairs(a); }, { sizes });
+  await run({ baseline: path, update: true, timeBudgetMs: 60, minSamples: 5, warmupMs: 5, globalWarmupMs: 0 });
+  reset();
+  const saved = JSON.parse(readFileSync(path, "utf8")).benchmarks;
+  assert.equal(bigO(saved.sum.growth.exponent), "O(n)");
+  assert.equal(bigO(saved.pairs.growth.exponent), "O(n²)");
+});
+
+test("scale: rejects sizes too close together to fit a curve", () => {
+  assert.throws(() => scale("x", () => () => 1, { sizes: [100, 200] }), /at least 3/);
+  assert.throws(() => scale("y", () => () => 1, { sizes: [100, 120, 140] }), /4x/);
+  reset();
+});
+
+test("formatChange: big changes read as multiples", () => {
+  assert.equal(formatChange(15.6), "16.6x slower");
+  assert.equal(formatChange(0.124), "+12.4%");
+  assert.equal(formatChange(-0.75), "4.0x faster");
+  assert.equal(formatChange(null), "new");
+});
+
+// --- first run ---
+
+test("run: the first local run records the baseline instead of throwing it away", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "benchguard-")), "baseline.json");
+  const ci = process.env.CI;
+  delete process.env.CI;
+  try {
+    reset();
+    bench("first", () => Math.sqrt(5));
+    await run({ baseline: path, timeBudgetMs: 20, minSamples: 3, warmupMs: 1, globalWarmupMs: 0 });
+    reset();
+  } finally {
+    if (ci !== undefined) process.env.CI = ci;
+  }
+  const saved = JSON.parse(readFileSync(path, "utf8")).benchmarks;
+  assert.deepEqual(Object.keys(saved), ["first"]);
+  assert.ok(saved.first.ref > 0 && saved.first.norm > 0);
 });

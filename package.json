@@ -1,7 +1,7 @@
 {
   "name": "benchguard",
   "version": "0.3.0",
-  "description": "Catch performance regressions in CI. Fails the build when a change makes your code meaningfully slower, without flaking on measurement noise.",
+  "description": "Catch performance regressions in CI. Fails the build when a change makes your code meaningfully slower or turns O(n) into O(n²), adjusted for machine speed so it never flakes on noise.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -40,7 +40,9 @@
     "regression",
     "ci",
     "perf",
-    "microbenchmark"
+    "microbenchmark",
+    "complexity",
+    "big-o"
   ],
   "license": "MIT",
   "engines": {

@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { relative } from "node:path";
+import { bold, cyan, dim, green, red, yellow } from "./color.js";
 
 export interface MeasureOptions {
   /** Total time to spend sampling one benchmark (ms). Default 500. */
@@ -35,23 +36,102 @@ export interface Stats {
   norm?: number;
   /** Relative margin of error of norm, in percent. */
   normRme?: number;
+  /** Set for scale() benchmarks. The other fields then describe the largest size. */
+  growth?: Growth;
+}
+
+export interface Growth {
+  /** Input sizes measured, smallest first. */
+  sizes: number[];
+  /** k in "time grows like n^k". 1 is linear, 2 is quadratic. */
+  exponent: number;
+  /** How cleanly the times follow that curve, 0 to 1. Below 0.8 the exponent is a guess. */
+  r2: number;
 }
 
 export type BenchFn = () => unknown | Promise<unknown>;
 
-interface Benchmark {
-  name: string;
-  fn: BenchFn;
-}
+type Benchmark =
+  | { name: string; fn: BenchFn }
+  | { name: string; setup: (n: number) => BenchFn; sizes: number[] };
 
 const registry: Benchmark[] = [];
 
+function register(b: Benchmark): void {
+  if (registry.some((r) => r.name === b.name)) {
+    throw new Error(`benchguard: duplicate benchmark name "${b.name}"`);
+  }
+  registry.push(b);
+}
+
 /** Register a benchmark. Sync or async functions both work. */
 export function bench(name: string, fn: BenchFn): void {
-  if (registry.some((b) => b.name === name)) {
-    throw new Error(`benchguard: duplicate benchmark name "${name}"`);
+  register({ name, fn });
+}
+
+/**
+ * Register a benchmark that runs at several input sizes and works out how the
+ * time grows: O(n), O(n²) and so on. `setup(n)` builds data of size n (not
+ * timed) and returns the function to time. A change that turns O(n) into O(n²)
+ * fails the check even when it's barely slower on your test data, because it
+ * will be much slower on real data.
+ */
+export function scale(
+  name: string,
+  setup: (n: number) => BenchFn,
+  opts: { sizes?: number[] } = {},
+): void {
+  const sizes = [...(opts.sizes ?? [500, 1000, 2000, 4000])].sort((a, b) => a - b);
+  if (sizes.length < 3 || sizes.some((n) => !(n > 0)) || sizes[sizes.length - 1] < sizes[0] * 4) {
+    throw new Error(
+      `benchguard: scale("${name}") needs at least 3 positive sizes, the largest at least 4x the smallest`,
+    );
   }
-  registry.push({ name, fn });
+  register({ name, setup, sizes });
+}
+
+/** Fit time = c * n^k on a log-log scale. Returns k and how well it fits. */
+export function fitGrowth(points: { n: number; t: number }[]): { exponent: number; r2: number } {
+  const xs = points.map((p) => Math.log(p.n));
+  const ys = points.map((p) => Math.log(p.t));
+  const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
+  const mx = mean(xs);
+  const my = mean(ys);
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+    syy += (ys[i] - my) ** 2;
+  }
+  return { exponent: sxy / sxx, r2: syy === 0 ? 1 : (sxy * sxy) / (sxx * syy) };
+}
+
+/**
+ * Name a growth exponent. n log n measures as about 1.1 over a typical size
+ * range, too close to 1 to tell apart reliably, so it reads as O(n).
+ */
+export function bigO(exponent: number): string {
+  if (exponent < 0.3) return "O(1)";
+  if (exponent < 1.45) return "O(n)";
+  if (exponent < 2.45) return "O(n²)";
+  if (exponent < 3.45) return "O(n³)";
+  return "worse than O(n³)";
+}
+
+async function measureScale(
+  b: { setup: (n: number) => BenchFn; sizes: number[] },
+  opts: MeasureOptions,
+): Promise<Stats> {
+  const timeBudgetMs = (opts.timeBudgetMs ?? 500) / 2;
+  const points: { n: number; t: number }[] = [];
+  let last: Stats | undefined;
+  for (const n of b.sizes) {
+    last = await measure(b.setup(n), { ...opts, timeBudgetMs });
+    points.push({ n, t: last.norm ?? last.median });
+  }
+  return { ...last!, growth: { sizes: b.sizes, ...fitGrowth(points) } };
 }
 
 /** Clear the registry. Mainly for tests. */
@@ -180,9 +260,10 @@ function reference(): number {
  */
 export function trustWarnings(s: Stats): string[] {
   const w: string[] = [];
-  if (s.rme > 10) {
+  const noise = s.normRme ?? s.rme;
+  if (noise > 10) {
     w.push(
-      `very noisy (±${s.rme.toFixed(1)}%): any regression smaller than that is invisible. ` +
+      `very noisy (±${noise.toFixed(1)}%): any regression smaller than that is invisible. ` +
         `Raise timeBudgetMs, or close whatever else is running.`,
     );
   }
@@ -195,6 +276,12 @@ export function trustWarnings(s: Stats): string[] {
     w.push(
       `${s.median.toFixed(2)}ns per op is suspiciously close to zero: the body may have been ` +
         `optimized away. Make the benchmark return a value that depends on the work.`,
+    );
+  }
+  if (s.growth && s.growth.r2 < 0.8) {
+    w.push(
+      `the times don't follow a clean curve across sizes (fit ${s.growth.r2.toFixed(2)}), so ` +
+        `${bigO(s.growth.exponent)} is a guess. Use sizes further apart, or bigger ones.`,
     );
   }
   if (s.batch >= MAX_BATCH) {
@@ -269,7 +356,19 @@ export interface Comparison {
   /** Combined relative measurement noise as a fraction. A change smaller than this is untrustworthy. */
   noiseFloor: number | null;
   status: Status;
+  /** How much slower this machine is than when the baseline was recorded (2 = half speed). */
+  machine?: number;
+  /** For scale() benchmarks: the O() class before and after. */
+  growthBefore?: string;
+  growthAfter?: string;
+  /** For scale() benchmarks: estimated slowdown vs the baseline at 10x the largest size. */
+  at10x?: number;
+  /** For a regression: "time" if it's slower now, "growth" if it will be slower as data grows. */
+  reason?: "time" | "growth";
 }
+
+/** A growth exponent must rise this much to count. Noise moves it by about 0.05. */
+const GROWTH_JUMP = 0.5;
 
 /**
  * Compare one current measurement against its baseline.
@@ -282,8 +381,9 @@ export function compareOne(
   cur: Stats,
   threshold: number,
 ): Comparison {
+  const growthAfter = cur.growth ? bigO(cur.growth.exponent) : undefined;
   if (!base) {
-    return { name, baseline: null, current: cur.median, delta: null, noiseFloor: null, status: "new" };
+    return { name, baseline: null, current: cur.median, delta: null, noiseFloor: null, status: "new", growthAfter };
   }
   // Baselines from 0.3.0 and older have no reference numbers: compare raw times.
   const adjusted =
@@ -293,10 +393,48 @@ export function compareOne(
   const after = adjusted ? cur.norm! * base.ref! : cur.median;
   const delta = after / before - 1;
   const noiseFloor = adjusted ? (base.normRme! + cur.normRme!) / 100 : (base.rme + cur.rme) / 100;
-  let status: Status = "ok";
-  if (delta > threshold && delta > noiseFloor) status = "regressed";
-  else if (delta < -threshold && -delta > noiseFloor) status = "improved";
-  return { name, baseline: before, current: after, delta, noiseFloor, status };
+  const out: Comparison = { name, baseline: before, current: after, delta, noiseFloor, status: "ok" };
+  if (adjusted) out.machine = cur.ref! / base.ref!;
+  if (delta > threshold && delta > noiseFloor) {
+    out.status = "regressed";
+    out.reason = "time";
+  } else if (delta < -threshold && -delta > noiseFloor) {
+    out.status = "improved";
+  }
+
+  if (base.growth && cur.growth) {
+    const jump = cur.growth.exponent - base.growth.exponent;
+    const trusted = base.growth.r2 >= 0.8 && cur.growth.r2 >= 0.8;
+    out.growthBefore = bigO(base.growth.exponent);
+    out.growthAfter = growthAfter;
+    // Same size ratio both runs, so 10x more data multiplies today's ratio by 10^jump.
+    out.at10x = (1 + delta) * 10 ** jump;
+    // A worse growth curve fails even when it's barely slower at test sizes:
+    // that's the time bomb that only goes off on production data.
+    if (trusted && jump >= GROWTH_JUMP && out.status !== "regressed") {
+      out.status = "regressed";
+      out.reason = "growth";
+    } else if (trusted && jump <= -GROWTH_JUMP && out.status === "ok") {
+      out.status = "improved";
+    }
+  } else {
+    out.growthAfter = growthAfter;
+  }
+  return out;
+}
+
+/** "16.6x slower" for big changes, "+12.0%" for small ones. */
+export function formatChange(delta: number | null): string {
+  if (delta === null) return "new";
+  const ratio = 1 + delta;
+  if (ratio >= 2) return `${ratio.toFixed(1)}x slower`;
+  if (ratio <= 0.5) return `${(1 / ratio).toFixed(1)}x faster`;
+  return `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`;
+}
+
+/** "~170x" for a projection: precise enough to sting, not pretending to be exact. */
+function formatTimes(x: number): string {
+  return x >= 10 ? `~${Math.round(x)}x` : `~${x.toFixed(1)}x`;
 }
 
 export interface RunOptions extends MeasureOptions {
@@ -331,71 +469,120 @@ function pad(s: string, n: number): string {
   return s.length >= n ? s : s + " ".repeat(n - s.length);
 }
 
-function formatDelta(r: Comparison): string {
-  return r.delta === null ? "-" : `${r.delta >= 0 ? "+" : ""}${(r.delta * 100).toFixed(1)}%`;
+const GROWTH_ORDER = ["O(1)", "O(n)", "O(n²)", "O(n³)", "worse than O(n³)"];
+
+function growthChanged(r: Comparison): boolean {
+  return !!r.growthBefore && !!r.growthAfter && r.growthBefore !== r.growthAfter;
 }
 
-function printTable(rows: Comparison[]): void {
-  const cols = {
-    name: Math.max(4, ...rows.map((r) => r.name.length)),
-    base: 12,
-    cur: 12,
-    delta: 9,
-  };
-  const head =
-    pad("name", cols.name) + "  " + pad("baseline", cols.base) + "  " +
-    pad("current", cols.cur) + "  " + pad("delta", cols.delta) + "  status";
-  console.log("\n" + head);
-  console.log("-".repeat(head.length));
+/** "At 10x the data: ~170x slower than before." */
+function projection(r: Comparison): string {
+  const x = r.at10x ?? 1;
+  return x >= 1
+    ? `At 10x the data: ${formatTimes(x)} slower than before.`
+    : `At 10x the data: ${formatTimes(1 / x)} faster than before.`;
+}
+
+/** One line per benchmark, plus bars and a projection for anything that got slower. */
+function printResults(rows: Comparison[]): void {
+  const width = Math.max(...rows.map((r) => r.name.length));
+  console.log("");
   for (const r of rows) {
-    const mark =
-      r.status === "regressed" ? "✗ SLOWER" :
-      r.status === "improved" ? "✓ faster" :
-      r.status === "new" ? "＋ new" : "ok";
-    console.log(
-      pad(r.name, cols.name) + "  " +
-      pad(r.baseline === null ? "-" : formatTime(r.baseline), cols.base) + "  " +
-      pad(formatTime(r.current), cols.cur) + "  " +
-      pad(formatDelta(r), cols.delta) + "  " + mark,
-    );
+    const icon = r.status === "regressed" ? red("✗") : r.status === "new" ? cyan("+") : green("✓");
+    const times =
+      r.baseline === null ? formatTime(r.current) : `${formatTime(r.baseline)} → ${formatTime(r.current)}`;
+    const change = formatChange(r.delta);
+    const shown =
+      r.status === "new" ? cyan("new") :
+      r.status === "regressed" && r.reason === "time" ? bold(red(change)) :
+      r.status === "improved" && !growthChanged(r) ? green(change) :
+      dim(change);
+    const label = r.growthAfter && !growthChanged(r) ? `  ${dim(r.growthAfter)}` : "";
+    console.log(`  ${icon} ${pad(r.name, width)}  ${pad(times, 21)}  ${shown}${label}`);
+
+    if (r.status === "regressed" && r.reason === "time" && r.baseline !== null) {
+      const max = Math.max(r.baseline, r.current);
+      const bar = (x: number) => "▇".repeat(Math.max(1, Math.round((x / max) * 30)));
+      console.log(`      ${dim("before")} ${dim(bar(r.baseline))}`);
+      console.log(`      ${dim("after ")} ${red(bar(r.current))}`);
+    }
+    if (growthChanged(r)) {
+      const worse = GROWTH_ORDER.indexOf(r.growthAfter!) > GROWTH_ORDER.indexOf(r.growthBefore!);
+      const paint = worse ? (s: string) => bold(red(s)) : green;
+      console.log(
+        `      ${dim("growth")} ${paint(`${r.growthBefore} → ${r.growthAfter}`)}   ${(worse ? red : green)(projection(r))}`,
+      );
+    }
+  }
+
+  const machine = rows.find((r) => r.machine !== undefined)?.machine;
+  if (machine !== undefined && (machine > 1.15 || machine < 0.87)) {
+    const how = machine > 1 ? `${machine.toFixed(1)}x slower` : `${(1 / machine).toFixed(1)}x faster`;
+    console.log(dim(`\n  This machine is running ${how} than when the baseline was recorded. The times above are adjusted for that.`));
   }
 }
 
 /**
- * Render results as a GitHub-flavored markdown table. In GitHub Actions this
- * lands on the run's summary page, where people actually look, instead of
- * being buried in a log nobody opens.
+ * Render results as GitHub-flavored markdown. In GitHub Actions this lands on
+ * the run's summary page, and in the PR comment, where people actually look.
  */
 export function summaryMarkdown(rows: Comparison[], threshold: number, title: string): string {
   const slower = rows.filter((r) => r.status === "regressed").length;
   const pct = (threshold * 100).toFixed(0);
-  const result = (r: Comparison) =>
-    r.status === "regressed" ? "🔴 slower" :
-    r.status === "improved" ? "🟢 faster" :
-    r.status === "new" ? "new" : "ok";
+  const result = (r: Comparison) => {
+    const word =
+      r.status === "regressed" ? "🔴 slower" :
+      r.status === "improved" ? "🟢 faster" :
+      r.status === "new" ? "new" : "ok";
+    if (growthChanged(r)) return `${word}, ${r.growthBefore} → ${r.growthAfter}`;
+    return r.growthAfter ? `${word}, ${r.growthAfter}` : word;
+  };
   // A "|" in a benchmark name would split the table cell.
   const cell = (s: string) => s.replace(/\|/g, "\\|");
+  const warnings = rows
+    .filter((r) => r.reason === "growth" || (growthChanged(r) && r.status === "regressed"))
+    .map(
+      (r) =>
+        `> ⚠️ **${cell(r.name)}** went from ${r.growthBefore} to ${r.growthAfter}. ` +
+        `At 10x the data it would be **${formatTimes(r.at10x ?? 1)} slower** than before.`,
+    );
   return [
     `### ${slower ? "🔴" : "✅"} benchguard: ${cell(title)}`,
     "",
-    slower
-      ? `**${slower} benchmark(s) got more than ${pct}% slower.**`
-      : `Nothing got more than ${pct}% slower.`,
+    !slower ? `Nothing got more than ${pct}% slower.`
+      : warnings.length ? `**${slower} benchmark(s) got slower.**`
+      : `**${slower} benchmark(s) got more than ${pct}% slower.**`,
     "",
     "| benchmark | before | after | change | result |",
     "| --- | ---: | ---: | ---: | --- |",
     ...rows.map(
       (r) =>
         `| ${cell(r.name)} | ${r.baseline === null ? "-" : formatTime(r.baseline)} | ` +
-        `${formatTime(r.current)} | ${formatDelta(r)} | ${result(r)} |`,
+        `${formatTime(r.current)} | ${formatChange(r.delta)} | ${result(r)} |`,
     ),
     "",
+    ...(warnings.length ? [...warnings, ""] : []),
     "",
   ].join("\n");
 }
 
 function readBaseline(path: string): Record<string, Stats> {
   return (JSON.parse(readFileSync(path, "utf8")) as BaselineFile).benchmarks ?? {};
+}
+
+function writeBaseline(path: string, benchmarks: Record<string, Stats>): void {
+  const file: BaselineFile = { version: 1, createdAt: new Date().toISOString(), benchmarks };
+  writeFileSync(path, JSON.stringify(file, null, 2) + "\n");
+}
+
+function printRecorded(current: Record<string, Stats>): void {
+  const width = Math.max(...Object.keys(current).map((n) => n.length));
+  console.log("");
+  for (const [name, s] of Object.entries(current)) {
+    const time = formatTime(s.norm !== undefined && s.ref !== undefined ? s.norm * s.ref : s.median);
+    const growth = s.growth ? `  ${dim(bigO(s.growth.exponent))}` : "";
+    console.log(`  ${green("●")} ${pad(name, width)}  ${pad(time, 10)}${growth}`);
+  }
 }
 
 /**
@@ -415,16 +602,17 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
     opts.threshold ?? 0.1,
   );
   const update = opts.update ?? process.argv.includes("--update");
+  const ci = !!process.env.CI;
+  // Tells the CLI this file loaded and reached run(), as opposed to crashing on import.
+  if (process.env.BENCHGUARD_REPORT) appendSummary("");
 
   if (registry.length === 0) {
-    console.error("benchguard: no benchmarks registered (call bench() before run())");
+    console.error("benchguard: no benchmarks registered (call bench() or scale() before run())");
     process.exitCode = 1;
     return;
   }
 
   // Spin the CPU to a steady clock before the first real measurement.
-  // ponytail: one warm-up spin handles cold-start; for steady-state run-to-run
-  // drift, run each benchmark in its own process invocation (see roadmap).
   {
     const spinNs = BigInt(Math.round((opts.globalWarmupMs ?? 300) * 1e6));
     const t0 = process.hrtime.bigint();
@@ -433,13 +621,16 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
     _sink = x;
   }
 
+  const tty = !!process.stdout.isTTY;
   const current: Record<string, Stats> = {};
   for (const b of registry) {
-    process.stdout.write(`  measuring ${b.name} ... `);
-    const s = await measure(b.fn, opts);
+    const label = `  measuring ${b.name}${"sizes" in b ? ` at ${b.sizes.length} sizes` : ""}...`;
+    if (tty) process.stdout.write(dim(label));
+    else console.log(label);
+    const s = "setup" in b ? await measureScale(b, opts) : await measure(b.fn, opts);
+    if (tty) process.stdout.write("\r\x1b[2K");
     current[b.name] = s;
-    console.log(`${formatTime(s.median)}/op  ±${s.rme.toFixed(1)}%`);
-    for (const w of trustWarnings(s)) console.log(`      ! ${w}`);
+    for (const w of trustWarnings(s)) console.log(yellow(`  ! ${b.name}: ${w}`));
   }
 
   if (update) {
@@ -455,17 +646,16 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
       }
     }
     const benchmarks = { ...existing, ...current };
-    const file: BaselineFile = { version: 1, createdAt: new Date().toISOString(), benchmarks };
-    writeFileSync(path, JSON.stringify(file, null, 2) + "\n");
+    writeBaseline(path, benchmarks);
+    printRecorded(current);
     console.log(
-      `\nBaseline written to ${path} ` +
-        `(${registry.length} recorded, ${Object.keys(benchmarks).length} total)`,
+      dim(`\nBaseline written to ${path} (${registry.length} recorded, ${Object.keys(benchmarks).length} total)`),
     );
     return;
   }
 
   if (!existsSync(path)) {
-    if (process.env.CI) {
+    if (ci) {
       console.log(`\nNo baseline at ${path}, so there's nothing to compare against yet.`);
       appendSummary(
         "### ✅ benchguard is set up\n\n" +
@@ -473,7 +663,11 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
           "Once this merges, every PR gets measured against it.\n\n",
       );
     } else {
-      console.log(`\nNo baseline at ${path}. Run with --update to record one.`);
+      // First local run: this run becomes the baseline, no extra command needed.
+      writeBaseline(path, current);
+      printRecorded(current);
+      console.log(`\nNo baseline yet, so this run is now the baseline ${dim(`(${path})`)}.`);
+      console.log("Change some code and run it again to compare.");
     }
     return;
   }
@@ -490,19 +684,28 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
   const comparisons = registry.map((b) =>
     compareOne(b.name, baseline[b.name], current[b.name], threshold),
   );
-  printTable(comparisons);
+  printResults(comparisons);
+
+  // A benchmark added since the baseline was recorded joins it on its first local run.
+  const added = registry.filter((b) => !baseline[b.name]);
+  if (added.length && !ci) {
+    writeBaseline(path, { ...baseline, ...Object.fromEntries(added.map((b) => [b.name, current[b.name]])) });
+    console.log(dim(`\n  Saved ${added.length} new benchmark(s) to the baseline.`));
+  }
 
   const regressed = comparisons.filter((c) => c.status === "regressed");
   if (regressed.length) {
-    console.error(`\n✗ ${regressed.length} regression(s) over ${(threshold * 100).toFixed(0)}% threshold`);
+    console.error(bold(red(`\n✗ ${regressed.length} benchmark(s) got slower.`)));
     console.error(
-      process.env.CI
-        ? "  If this slowdown is on purpose, merge anyway. Later PRs compare against the new base."
-        : "  If this slowdown is on purpose, re-record the baseline with --update.",
+      dim(
+        ci
+          ? "  If this slowdown is on purpose, merge anyway. Later PRs compare against the new base."
+          : "  If this slowdown is on purpose, re-record the baseline with --update.",
+      ),
     );
     process.exitCode = 1;
   } else {
-    console.log("\n✓ no regressions");
+    console.log(green("\n✓ no regressions"));
   }
 
   const title = relative(process.cwd(), process.argv[1] ?? "").replace(/\\/g, "/") || "benchmarks";
@@ -510,13 +713,17 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
   return comparisons;
 }
 
-/** Append to the GitHub Actions run summary page. A no-op outside Actions. */
+/**
+ * Append to the GitHub Actions run summary page, and to the report the CLI
+ * turns into a PR comment. A no-op when neither is set.
+ */
 function appendSummary(markdown: string): void {
-  const file = process.env.GITHUB_STEP_SUMMARY;
-  if (!file) return;
-  try {
-    appendFileSync(file, markdown);
-  } catch (e) {
-    console.error(`  note: could not write the GitHub summary: ${(e as Error).message}`);
+  for (const file of [process.env.GITHUB_STEP_SUMMARY, process.env.BENCHGUARD_REPORT]) {
+    if (!file) continue;
+    try {
+      appendFileSync(file, markdown);
+    } catch (e) {
+      console.error(`  note: could not write ${file}: ${(e as Error).message}`);
+    }
   }
 }

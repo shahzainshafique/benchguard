@@ -29,11 +29,11 @@ won't notice with test data. Production will.
 Nothing in a normal CI pipeline catches this. benchguard does:
 
 ```
-name                                     baseline      current       delta      status
---------------------------------------------------------------------------------------
-enrichOrders (5k orders x 1k customers)  198.38 µs     6.23 ms       +3042.8%   ✗ SLOWER
+  ✗ enrichOrders (5k orders x 1k customers)  198.38 µs → 6.23 ms  31.4x slower
+      before ▇
+      after  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇
 
-✗ 1 regression(s) over 15% threshold
+✗ 1 benchmark(s) got slower.
 ```
 
 Build goes red. Same as a failing test. You find out in the PR, not from a
@@ -74,28 +74,66 @@ npx benchguard init
   create  .github/workflows/benchguard.yml
 ```
 
-That gives you a working starter benchmark and a CI workflow. Record how fast
-the starter is, then check it:
+That gives you a working starter benchmark and a CI workflow. Run it once:
 
 ```bash
-npx benchguard --update    # record how fast it is right now
-npx benchguard             # check again, it passes
+npx benchguard
+```
+
+```
+  ● find users by id  388.16 µs   O(n)
+
+No baseline yet, so this run is now the baseline (benchguard.baseline.json).
+Change some code and run it again to compare.
 ```
 
 Now break it on purpose. Open `bench/example.bench.mjs` and do what the comment
-says: swap the `Map` lookup for `.find()`. Run the check again:
+says: swap the `Map` lookup for `.find()`. Run it again:
 
 ```
-name                 baseline      current       delta      status
-------------------------------------------------------------------
-find 2k users by id  116.77 µs     954.80 µs     +717.7%    ✗ SLOWER
+  ✗ find users by id  388.16 µs → 4.92 ms    12.7x slower
+      before ▇▇
+      after  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇
+      growth O(n) → O(n²)   At 10x the data: ~98x slower than before.
 
-✗ 1 regression(s) over 10% threshold
+✗ 1 benchmark(s) got slower.
   If this slowdown is on purpose, re-record the baseline with --update.
 ```
 
 It exits with code 1, so CI fails the build on its own. No plugin, no config
 file, and benchguard has zero dependencies of its own.
+
+## It sees the slowdown that hasn't happened yet
+
+Look at the last line of that output again: **at 10x the data, ~98x slower.**
+
+A slowdown on your test data is only half the story. The scary part is how the
+time *grows*. The `Map` version does one step per user, so twice the users means
+twice the time. That's called O(n). The `.find()` version scans the whole list
+for every user, so twice the users means *four times* the time. That's O(n²).
+On 4,000 test users it's 12x slower. On the 40,000 users you'll have next year,
+it's about 100x.
+
+`scale()` finds this for you. Instead of one input, give it a function that
+builds input of any size `n`:
+
+```js
+import { scale, run } from "benchguard";
+
+scale("enrichOrders", (n) => {
+  const customers = makeCustomers(n);       // building the data isn't timed
+  const orders = makeOrders(n * 5);
+  return () => enrichOrders(orders, customers);   // this is what gets timed
+});
+
+await run();
+```
+
+benchguard runs it at 500, 1,000, 2,000 and 4,000, fits a curve through the
+times, and remembers the shape. If a change bends the curve from O(n) to O(n²),
+the build fails **even if it's barely slower at your test sizes**, because that's
+exactly the bug that only shows up once real users arrive. Pick your own sizes
+with `scale(name, setup, { sizes: [100, 1000, 10000] })`.
 
 ## Benchmark your own code
 
@@ -121,6 +159,8 @@ A few rules that save you a headache:
 
 - **Put bench files in `bench/` and end the name with `.bench.mjs`** (or
   `.bench.mts` for TypeScript). `npx benchguard` finds and runs all of them.
+- **Use `scale()` for anything that loops over a list**, and `bench()` for
+  everything else.
 - **Use `.mjs`, not `.js`.** A `.js` file with `import` crashes in any project
   that hasn't set `"type": "module"`, and `npm init` doesn't set it. `.mjs` works
   everywhere. Same for TypeScript: use `.mts`.
@@ -130,8 +170,10 @@ A few rules that save you a headache:
 - **Several bench files are fine.** They share one baseline file and each keeps
   its own numbers.
 
-TypeScript bench files run directly on Node 22.18 and newer. On older Node, run
-them with `npx tsx bench/orders.bench.mts`.
+**TypeScript:** if your project has `tsx` installed, `npx benchguard` uses it for
+`.ts` and `.mts` bench files. No config. Without it, they still run on Node 22.18
+and newer when your project has `"type": "module"`, and benchguard tells you to
+`npm i -D tsx` when one won't load.
 
 ## Why it won't spam you with false alarms
 
@@ -166,6 +208,26 @@ Under the hood it takes hundreds of samples and reports the **median** instead o
 the average, so one unlucky garbage collection pause can't skew the result. It
 also warms up the CPU before the first measurement, because code always runs
 slower on a cold start and that alone can look like a fake regression.
+
+### It adjusts for how fast your machine is today
+
+Here's a problem every benchmark tool has. Your laptop isn't the same speed all
+day. Plug it in, unplug it, let it heat up, let a virus scan start, and the
+*same code* reads 30% faster or slower. We hit this ourselves: unchanged code
+reported "57% faster" an hour after recording. Flip that around and it's a
+failed build for nothing.
+
+So every time benchguard times your code, it also times a small fixed piece of
+work right next to it. When the machine slows down, both slow down together, and
+benchguard compares the *ratio*. The machine cancels out.
+
+| same code, 8 fresh runs, one laptop | spread between runs |
+| --- | ---: |
+| raw time | 31.5% |
+| time adjusted for machine speed | **4.4%** |
+
+When the machine is noticeably faster or slower than when the baseline was
+recorded, benchguard says so and shows the adjusted times.
 
 ## It tells you when your benchmark is lying
 
@@ -231,16 +293,21 @@ You don't have to write any of this. `npx benchguard init` already created
 `.github/workflows/benchguard.yml`, which does exactly that. Commit it, open a
 PR, and you're done.
 
-When a PR makes something slower, the check fails and this shows up on the
-run's summary page, right where people look:
+When a PR makes something slower, the check fails and benchguard posts this as
+a comment on the PR, right where the reviewer is already looking:
 
 > ### 🔴 benchguard: bench/example.bench.mjs
 >
-> **1 benchmark(s) got more than 25% slower.**
+> **1 benchmark(s) got slower.**
 >
 > | benchmark | before | after | change | result |
 > | --- | ---: | ---: | ---: | --- |
-> | find 2k users by id | 138.80 µs | 993.45 µs | +615.7% | 🔴 slower |
+> | find users by id | 388.16 µs | 5.24 ms | 13.5x slower | 🔴 slower, O(n) → O(n²) |
+>
+> > ⚠️ **find users by id** went from O(n) to O(n²). At 10x the data it would be **~106x slower** than before.
+
+It's one comment per PR, updated on every push instead of piling up. The same
+table goes on the run's summary page too.
 
 What the workflow takes care of for you:
 
@@ -248,6 +315,9 @@ What the workflow takes care of for you:
   compare against yet, so it passes with a "benchguard is set up" note. It
   starts guarding from the next PR on.
 - **New bench files need no workflow edits.** It runs everything in `bench/`.
+- **The PR comment needs no setup.** The workflow passes GitHub's built-in
+  token. PRs from forks don't get a comment (GitHub doesn't allow it), but the
+  check and the summary page still work.
 - **The threshold is 25% in CI.** Shared CI machines are noisy, and the
   regressions worth catching are 30x, not 3%. A guard that never cries wolf is a
   guard your team keeps turned on. Change `--threshold` in the workflow if you
@@ -262,14 +332,13 @@ The generated workflow uses `npm ci`. If you use pnpm or yarn, change the two
 
 ### Or keep it simple and commit a baseline
 
-Without CI, you can record once with `--update`, commit
-`benchguard.baseline.json`, and run without the flag after that. When a change is
+Without CI, commit the `benchguard.baseline.json` your first run wrote, and
+every run after that checks against it. When a change is
 *supposed* to affect speed, re-record and commit it, like updating a snapshot.
 
-Be warned that a committed baseline goes stale even on the same computer. This
-repo's own demo baseline drifted 15% to 30% over one month on the same laptop,
-with zero code changes, just from power settings, background apps and
-temperature. If you commit one, re-record it often. The CI workflow avoids the
+The machine-speed adjustment keeps a committed baseline honest far longer than
+raw times would, but it can't fix everything: a new Node version or a different
+CPU model changes what's fast. Re-record now and then. The CI workflow avoids the
 problem completely because it measures both sides fresh, minutes apart.
 
 ## Things you should know
@@ -321,6 +390,7 @@ npx benchguard --help
 
 ```ts
 bench(name: string, fn: () => unknown | Promise<unknown>): void
+scale(name: string, setup: (n: number) => () => unknown, opts?: { sizes?: number[] }): void
 run(opts?: RunOptions): Promise<Comparison[] | undefined>
 
 // if you just want the numbers and no baseline machinery:
@@ -334,13 +404,15 @@ These work on any bench file and override what's written inside it.
 
 | flag              | env var                | what it does                          |
 | ----------------- | ---------------------- | ------------------------------------- |
-| `--update`        |                        | record a new baseline instead of checking |
+| `--update`        |                        | record a new baseline instead of checking (the first run does this on its own) |
 | `--baseline path` | `BENCHGUARD_BASELINE`  | where to read or write the baseline   |
 | `--threshold n`   | `BENCHGUARD_THRESHOLD` | how much slower before it fails, e.g. `0.25` |
 
 A flag beats an env var, and an env var beats the value in your file. A
 threshold that isn't a real number stops the run with an error instead of
 quietly letting everything pass.
+
+Colors turn off when the output isn't a terminal, or when `NO_COLOR` is set.
 
 **`RunOptions`** (set inside your bench file)
 
