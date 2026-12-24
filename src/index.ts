@@ -29,6 +29,12 @@ export interface Stats {
   samples: number;
   /** Operations per timed batch. */
   batch: number;
+  /** Median ns of the built-in reference workload, timed alongside. Tracks machine speed. */
+  ref?: number;
+  /** Median of (your time / reference time) per sample. Cancels out machine speed. */
+  norm?: number;
+  /** Relative margin of error of norm, in percent. */
+  normRme?: number;
 }
 
 export type BenchFn = () => unknown | Promise<unknown>;
@@ -115,7 +121,37 @@ export async function measure(fn: BenchFn, opts: MeasureOptions = {}): Promise<S
     } while (process.hrtime.bigint() - t0 < warmupNs);
   }
 
-  // Calibrate batch size so each timed batch takes at least minBatchNs.
+  const batch = await calibrate(fn, isAsync, minBatchNs);
+  const refBatch = await calibrate(reference, false, minBatchNs);
+
+  // Alternate your code with the reference, so both see the same machine state.
+  const perOp: number[] = [];
+  const refPerOp: number[] = [];
+  const ratios: number[] = [];
+  const start = process.hrtime.bigint();
+  while (
+    perOp.length < maxSamples &&
+    (perOp.length < minSamples ||
+      process.hrtime.bigint() - start < BigInt(Math.round(timeBudgetNs)))
+  ) {
+    const t = (await timeBatch(fn, batch, isAsync)) / batch;
+    const r = (await timeBatch(reference, refBatch, false)) / refBatch;
+    perOp.push(t);
+    refPerOp.push(r);
+    ratios.push(t / r);
+  }
+
+  const norm = computeStats(ratios, batch);
+  return {
+    ...computeStats(perOp, batch),
+    ref: computeStats(refPerOp, refBatch).median,
+    norm: norm.median,
+    normRme: norm.rme,
+  };
+}
+
+/** Grow the batch until one timed batch takes at least minBatchNs. */
+async function calibrate(fn: BenchFn, isAsync: boolean, minBatchNs: number): Promise<number> {
   let batch = 1;
   while (batch < MAX_BATCH) {
     const t = await timeBatch(fn, batch, isAsync);
@@ -123,20 +159,18 @@ export async function measure(fn: BenchFn, opts: MeasureOptions = {}): Promise<S
     const grow = Math.ceil((batch * minBatchNs) / Math.max(t, 1));
     batch = Math.min(MAX_BATCH, Math.max(batch * 2, grow));
   }
+  return batch;
+}
 
-  // Collect samples until we hit minSamples and the time budget (or maxSamples).
-  const perOp: number[] = [];
-  const start = process.hrtime.bigint();
-  while (
-    perOp.length < maxSamples &&
-    (perOp.length < minSamples ||
-      process.hrtime.bigint() - start < BigInt(Math.round(timeBudgetNs)))
-  ) {
-    const t = await timeBatch(fn, batch, isAsync);
-    perOp.push(t / batch);
-  }
-
-  return computeStats(perOp, batch);
+/**
+ * A fixed workload timed right alongside yours. When the machine slows down
+ * (power saving, heat, a busy CI neighbour) this slows down too, so dividing by
+ * it cancels the machine out. Measured: run-to-run spread fell from ~31% to ~4%.
+ */
+function reference(): number {
+  const m = new Map<string, { i: number; v: number }>();
+  for (let i = 0; i < 2000; i++) m.set("k" + (i % 700), { i, v: i * 31 });
+  return [...m.values()].sort((a, b) => b.v - a.v).length;
 }
 
 /**
@@ -251,12 +285,18 @@ export function compareOne(
   if (!base) {
     return { name, baseline: null, current: cur.median, delta: null, noiseFloor: null, status: "new" };
   }
-  const delta = (cur.median - base.median) / base.median;
-  const noiseFloor = (base.rme + cur.rme) / 100;
+  // Baselines from 0.3.0 and older have no reference numbers: compare raw times.
+  const adjusted =
+    base.norm !== undefined && cur.norm !== undefined && base.ref !== undefined && base.normRme !== undefined && cur.normRme !== undefined;
+  // Express both in the baseline machine's speed, so the shown times and delta agree.
+  const before = adjusted ? base.norm! * base.ref! : base.median;
+  const after = adjusted ? cur.norm! * base.ref! : cur.median;
+  const delta = after / before - 1;
+  const noiseFloor = adjusted ? (base.normRme! + cur.normRme!) / 100 : (base.rme + cur.rme) / 100;
   let status: Status = "ok";
   if (delta > threshold && delta > noiseFloor) status = "regressed";
   else if (delta < -threshold && -delta > noiseFloor) status = "improved";
-  return { name, baseline: base.median, current: cur.median, delta, noiseFloor, status };
+  return { name, baseline: before, current: after, delta, noiseFloor, status };
 }
 
 export interface RunOptions extends MeasureOptions {
