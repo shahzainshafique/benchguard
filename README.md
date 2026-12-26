@@ -135,6 +135,21 @@ the build fails **even if it's barely slower at your test sizes**, because that'
 exactly the bug that only shows up once real users arrive. Pick your own sizes
 with `scale(name, setup, { sizes: [100, 1000, 10000] })`.
 
+Run through `npx benchguard`, it also **counts the steps** your code takes and
+names the line behind the change:
+
+```
+      growth O(n) → O(n²)   At 10x the data: ~171x slower than before.
+      bench/example.bench.mjs:7  return wanted.map((id) => users.find((u) => u.id === id));
+      8,002,000 steps at the largest size, was 4,000
+```
+
+A step count is the same on a busy laptop and a quiet one, so it decides O(n) or
+O(n²) and the timer only decides "slower". To keep the timings clean, counting
+happens in a separate run first, so each bench file runs twice. Work inside
+sorting, regular expressions and `...` copies isn't counted, only timed. The
+counting idea comes from [trend-prof](https://doi.org/10.1145/1287624.1287681) (2007).
+
 ## Benchmark your own code
 
 Swap the starter for a function your app actually runs a lot. A bench file is a
