@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { relative } from "node:path";
+import { countWork } from "./count.js";
 import { bold, cyan, dim, green, red, yellow } from "./color.js";
 
 export interface MeasureOptions {
@@ -47,6 +48,19 @@ export interface Growth {
   exponent: number;
   /** How cleanly the times follow that curve, 0 to 1. Below 0.8 the exponent is a guess. */
   r2: number;
+  /** The same thing measured by counting steps, which doesn't wobble. Set when run through the CLI. */
+  work?: Work;
+}
+
+export interface Work {
+  /** k in "steps grow like n^k". */
+  exponent: number;
+  r2: number;
+  /** Steps taken by the busiest line at each size. */
+  steps: number[];
+  /** The busiest line, as "file:line", and the code on it. */
+  line?: string;
+  code?: string;
 }
 
 export type BenchFn = () => unknown | Promise<unknown>;
@@ -118,6 +132,10 @@ export function bigO(exponent: number): string {
   if (exponent < 2.45) return "O(n²)";
   if (exponent < 3.45) return "O(n³)";
   return "worse than O(n³)";
+}
+
+function growthLabel(g: Growth): string {
+  return bigO((g.work ?? g).exponent);
 }
 
 async function measureScale(
@@ -278,7 +296,7 @@ export function trustWarnings(s: Stats): string[] {
         `optimized away. Make the benchmark return a value that depends on the work.`,
     );
   }
-  if (s.growth && s.growth.r2 < 0.8) {
+  if (s.growth && !s.growth.work && s.growth.r2 < 0.8) {
     w.push(
       `the times don't follow a clean curve across sizes (fit ${s.growth.r2.toFixed(2)}), so ` +
         `${bigO(s.growth.exponent)} is a guess. Use sizes further apart, or bigger ones.`,
@@ -363,6 +381,11 @@ export interface Comparison {
   growthAfter?: string;
   /** For scale() benchmarks: estimated slowdown vs the baseline at 10x the largest size. */
   at10x?: number;
+  /** For a growth regression found by counting: the line behind it, and its steps before and after. */
+  line?: string;
+  code?: string;
+  steps?: number;
+  stepsBefore?: number;
   /** For a regression: "time" if it's slower now, "growth" if it will be slower as data grows. */
   reason?: "time" | "growth";
 }
@@ -381,8 +404,8 @@ export function compareOne(
   cur: Stats,
   threshold: number,
 ): Comparison {
-  const growthAfter = cur.growth ? bigO(cur.growth.exponent) : undefined;
   if (!base) {
+    const growthAfter = cur.growth && growthLabel(cur.growth);
     return { name, baseline: null, current: cur.median, delta: null, noiseFloor: null, status: "new", growthAfter };
   }
   // Baselines from 0.3.0 and older have no reference numbers: compare raw times.
@@ -403,10 +426,23 @@ export function compareOne(
   }
 
   if (base.growth && cur.growth) {
-    const jump = cur.growth.exponent - base.growth.exponent;
-    const trusted = base.growth.r2 >= 0.8 && cur.growth.r2 >= 0.8;
-    out.growthBefore = bigO(base.growth.exponent);
-    out.growthAfter = growthAfter;
+    // Counts decide, because they don't wobble. The timer only gets a say when the
+    // time really changed and the counts didn't: that's work the counter can't see,
+    // like sorting, regular expressions or copying with a spread.
+    const was = base.growth.work;
+    const now = cur.growth.work;
+    const counted = was && now && (out.status === "ok" || Math.abs(now.exponent - was.exponent) >= GROWTH_JUMP);
+    const [from, to] = counted ? [was, now] : [base.growth, cur.growth];
+    const jump = to.exponent - from.exponent;
+    const trusted = from.r2 >= 0.8 && to.r2 >= 0.8;
+    out.growthBefore = bigO(from.exponent);
+    out.growthAfter = bigO(to.exponent);
+    if (counted && jump >= GROWTH_JUMP) {
+      out.line = now.line;
+      out.code = now.code;
+      out.steps = now.steps[now.steps.length - 1];
+      out.stepsBefore = was.steps[was.steps.length - 1];
+    }
     // Same size ratio both runs, so 10x more data multiplies today's ratio by 10^jump.
     out.at10x = (1 + delta) * 10 ** jump;
     // A worse growth curve fails even when it's barely slower at test sizes:
@@ -417,8 +453,8 @@ export function compareOne(
     } else if (trusted && jump <= -GROWTH_JUMP && out.status === "ok") {
       out.status = "improved";
     }
-  } else {
-    out.growthAfter = growthAfter;
+  } else if (cur.growth) {
+    out.growthAfter = growthLabel(cur.growth);
   }
   return out;
 }
@@ -483,6 +519,12 @@ function projection(r: Comparison): string {
     : `At 10x the data: ${formatTimes(1 / x)} faster than before.`;
 }
 
+/** "80,200 steps at the largest size, was 400" */
+function stepsText(r: Comparison): string {
+  const f = (n?: number) => (n ?? 0).toLocaleString("en-US");
+  return `${f(r.steps)} steps at the largest size, was ${f(r.stepsBefore)}`;
+}
+
 /** One line per benchmark, plus bars and a projection for anything that got slower. */
 function printResults(rows: Comparison[]): void {
   const width = Math.max(...rows.map((r) => r.name.length));
@@ -512,6 +554,10 @@ function printResults(rows: Comparison[]): void {
       console.log(
         `      ${dim("growth")} ${paint(`${r.growthBefore} → ${r.growthAfter}`)}   ${(worse ? red : green)(projection(r))}`,
       );
+      if (r.line) {
+        console.log(`      ${bold(r.line)}  ${dim(r.code ?? "")}`);
+        console.log(`      ${dim(stepsText(r))}`);
+      }
     }
   }
 
@@ -544,7 +590,8 @@ export function summaryMarkdown(rows: Comparison[], threshold: number, title: st
     .map(
       (r) =>
         `> ⚠️ **${cell(r.name)}** went from ${r.growthBefore} to ${r.growthAfter}. ` +
-        `At 10x the data it would be **${formatTimes(r.at10x ?? 1)} slower** than before.`,
+        `At 10x the data it would be **${formatTimes(r.at10x ?? 1)} slower** than before.` +
+        (r.line ? `\n>\n> \`${r.line}\`: \`${(r.code ?? "").replace(/`/g, "'")}\`, ${stepsText(r)}.` : ""),
     );
   return [
     `### ${slower ? "🔴" : "✅"} benchguard: ${cell(title)}`,
@@ -580,7 +627,7 @@ function printRecorded(current: Record<string, Stats>): void {
   console.log("");
   for (const [name, s] of Object.entries(current)) {
     const time = formatTime(s.norm !== undefined && s.ref !== undefined ? s.norm * s.ref : s.median);
-    const growth = s.growth ? `  ${dim(bigO(s.growth.exponent))}` : "";
+    const growth = s.growth ? `  ${dim(growthLabel(s.growth))}` : "";
     console.log(`  ${green("●")} ${pad(name, width)}  ${pad(time, 10)}${growth}`);
   }
 }
@@ -612,6 +659,18 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
     return;
   }
 
+  // The CLI's counting pass: count, save, and time nothing. See startCounting() for why it's separate.
+  const countOut = process.env.BENCHGUARD_COUNT_OUT;
+  if (countOut) {
+    const work: Record<string, Work> = {};
+    for (const b of registry) if ("setup" in b) work[b.name] = await countWork(b.setup, b.sizes);
+    writeFileSync(countOut, JSON.stringify(work));
+    return;
+  }
+  const countsPath = process.env.BENCHGUARD_COUNTS;
+  const counts: Record<string, Work> =
+    countsPath && existsSync(countsPath) ? JSON.parse(readFileSync(countsPath, "utf8")) : {};
+
   // Spin the CPU to a steady clock before the first real measurement.
   {
     const spinNs = BigInt(Math.round((opts.globalWarmupMs ?? 300) * 1e6));
@@ -629,6 +688,7 @@ export async function run(opts: RunOptions = {}): Promise<Comparison[] | undefin
     else console.log(label);
     const s = "setup" in b ? await measureScale(b, opts) : await measure(b.fn, opts);
     if (tty) process.stdout.write("\r\x1b[2K");
+    if (s.growth && counts[b.name]) s.growth.work = counts[b.name];
     current[b.name] = s;
     for (const w of trustWarnings(s)) console.log(yellow(`  ! ${b.name}: ${w}`));
   }

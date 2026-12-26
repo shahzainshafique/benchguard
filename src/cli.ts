@@ -23,6 +23,7 @@ const HELP = `benchguard: fail CI when your code gets slower
 
 const BENCH_FILE = /\.bench\.[cm]?[jt]s$/;
 const TS_FILE = /\.[cm]?ts$/;
+const COUNTER = new URL("./count.js", import.meta.url).href;
 const MARKER = "<!-- benchguard -->";
 
 const EXAMPLE = `// A starter benchmark. Once you've seen it work, point it at a function from
@@ -159,9 +160,18 @@ async function runAll(argv: string[]): Promise<number> {
     reports.push(report);
     console.log(bold(`\n> ${file}`));
     const ts = TS_FILE.test(file);
-    const r = spawnSync(process.execPath, [...(ts && hasTsx ? ["--import", "tsx"] : []), file, ...flags], {
+    const node = ts && hasTsx ? ["--import", "tsx"] : [];
+    // Count steps in a process of its own, because counting slows code down and would spoil
+    // the timings. If this pass fails, growth falls back to the timer, and the timed run
+    // below shows whatever went wrong.
+    const counts = join(dir, `${i}.json`);
+    spawnSync(process.execPath, [...node, "--import", COUNTER, file, ...flags], {
+      stdio: "ignore",
+      env: { ...process.env, BENCHGUARD_COUNT_OUT: counts },
+    });
+    const r = spawnSync(process.execPath, [...node, file, ...flags], {
       stdio: "inherit",
-      env: { ...process.env, BENCHGUARD_REPORT: report },
+      env: { ...process.env, BENCHGUARD_REPORT: report, BENCHGUARD_COUNTS: counts },
     });
     if (r.status !== 0) {
       failed = true;

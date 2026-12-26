@@ -1,0 +1,207 @@
+import { readFileSync } from "node:fs";
+import { Session, type Profiler } from "node:inspector";
+import { SourceMap } from "node:module";
+import { relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fitGrowth, type BenchFn, type Work } from "./index.js";
+
+/**
+ * Counts how many steps code takes instead of timing it. The answer is the same
+ * on a busy laptop, a CI runner, Linux or Windows.
+ *
+ * The idea of finding growth by counting comes from trend-prof (Goldsmith,
+ * Aiken and Wilkerson, 2007), which did it for C programs.
+ */
+
+let session: Session | undefined;
+
+function post<T>(method: string, params?: object): T {
+  let out: T | undefined;
+  // Inspector calls run synchronously when the session is in the same thread.
+  session!.post(method, params, (err: Error | null, result?: object) => {
+    if (err) throw err;
+    out = result as T;
+  });
+  return out as T;
+}
+
+/**
+ * Must run before the code being counted runs for the first time. V8 compiles
+ * step counters into a function when it's first called: start late and it
+ * reports far too few steps, with no error.
+ *
+ * Those counters stay in the compiled code and make it several times slower,
+ * so never time anything in a process that has counted.
+ */
+export function startCounting(): void {
+  if (session) return;
+  session = new Session();
+  session.connect();
+  // Needed to find line numbers. Stays on: turning it off wipes the step counters, with no error.
+  post("Debugger.enable");
+  post("Debugger.setSkipAllPauses", { skip: true });
+  post("Profiler.enable");
+  post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+}
+
+// The CLI loads this file with --import, ahead of the bench file and everything it imports.
+if (process.env.BENCHGUARD_COUNT_OUT) startCounting();
+
+// V8 can't see inside built-ins, so these are wrapped to add up the items they walk.
+type Walk = (list: ArrayLike<unknown>, args: unknown[], result: any) => number;
+const whole: Walk = (list) => list.length;
+const WALKS: Record<string, Walk> = {
+  includes: (list, args, found) => (found ? Math.max(1, indexOf.call(list, args[0]) + 1) : list.length),
+  indexOf: (list, _, at) => (at < 0 ? list.length : at + 1),
+  lastIndexOf: (list, _, at) => (at < 0 ? list.length : list.length - at),
+  slice: (_, __, copy) => copy.length,
+  concat: (_, __, copy) => copy.length,
+  splice: whole,
+  shift: whole,
+  unshift: whole,
+  reverse: whole,
+  join: whole,
+};
+const indexOf = Array.prototype.indexOf;
+
+/** Run fn once and add up the items walked inside built-ins. With `sites`, also note which line asked. */
+async function walk(fn: BenchFn, sites?: Map<string, number>): Promise<number> {
+  let total = 0;
+  let busy = false; // finding the caller uses these same array methods
+  const proto = Array.prototype as unknown as Record<string, Function>;
+  const originals = Object.keys(WALKS).map((name) => [name, proto[name]] as const);
+  const define = (name: string, value: Function) =>
+    Object.defineProperty(proto, name, { value, configurable: true, writable: true, enumerable: false });
+  for (const [name, original] of originals) {
+    define(name, function (this: ArrayLike<unknown>, ...args: unknown[]) {
+      const result = Reflect.apply(original, this, args);
+      if (busy) return result;
+      const steps = WALKS[name](this, args, result);
+      total += steps;
+      if (sites && steps > 0) {
+        busy = true;
+        const where = callerOf();
+        busy = false;
+        sites.set(where, (sites.get(where) ?? 0) + steps);
+      }
+      return result;
+    });
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [name, original] of originals) define(name, original);
+  }
+  return total;
+}
+
+/** "file:line" of the nearest stack frame that isn't this file or Node itself. */
+function callerOf(): string {
+  const self = fileURLToPath(import.meta.url);
+  for (const frame of (new Error().stack ?? "").split("\n")) {
+    const m = /((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/.exec(frame);
+    if (!m) continue;
+    const path = toPath(m[1]);
+    if (path !== self) return `${path}:${m[2]}`;
+  }
+  return "";
+}
+
+function toPath(url: string): string {
+  return url.startsWith("file:") ? fileURLToPath(url.replace(/[?#].*$/, "")) : url;
+}
+
+interface Block {
+  script: Profiler.ScriptCoverage;
+  offset: number;
+  count: number;
+}
+
+const takeCounts = () =>
+  post<Profiler.TakePreciseCoverageReturnType>("Profiler.takePreciseCoverage").result.filter(
+    (s) => /^(file:|\/|[A-Za-z]:[\\/])/.test(s.url) && s.url !== import.meta.url,
+  );
+
+function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
+  let top: Block | undefined;
+  for (const script of scripts)
+    for (const f of script.functions)
+      for (const r of f.ranges)
+        if (!top || r.count > top.count) top = { script, offset: r.startOffset, count: r.count };
+  return top;
+}
+
+/** V8 folds a block into its parent when both ran equally often, so look up the innermost range around it. */
+function countAt(scripts: Profiler.ScriptCoverage[], block: Block): number {
+  let size = Infinity;
+  let count = 0;
+  for (const f of scripts.find((s) => s.scriptId === block.script.scriptId)?.functions ?? [])
+    for (const r of f.ranges)
+      if (r.startOffset <= block.offset && block.offset < r.endOffset && r.endOffset - r.startOffset <= size) {
+        size = r.endOffset - r.startOffset;
+        count = r.count;
+      }
+  return count;
+}
+
+/** "file:line" in the original source, through an inline source map if there is one (tsx adds them). */
+function lineOfBlock(block: Block): string {
+  const { scriptSource } = post<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId: block.script.scriptId });
+  const before = scriptSource.slice(0, block.offset).split("\n");
+  let line = before.length;
+  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)\s*$/.exec(scriptSource);
+  if (map) {
+    const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(
+      line - 1,
+      before[before.length - 1].length,
+    );
+    if ("originalLine" in entry) line = entry.originalLine + 1;
+  }
+  return `${toPath(block.script.url)}:${line}`;
+}
+
+/** Turn an absolute "file:line" into a short one plus the code on that line. */
+function describe(where: string): { line?: string; code?: string } {
+  const m = /^(.*):(\d+)$/.exec(where);
+  if (!m) return {};
+  const line = `${relative(process.cwd(), m[1]).replace(/\\/g, "/")}:${m[2]}`;
+  try {
+    return { line, code: readFileSync(m[1], "utf8").split("\n")[Number(m[2]) - 1]?.trim().slice(0, 100) };
+  } catch {
+    return { line };
+  }
+}
+
+/**
+ * Run a scale() benchmark once per size and count the steps of its busiest
+ * line. Call startCounting() first, in a process that won't time anything.
+ */
+export async function countWork(setup: (n: number) => BenchFn, sizes: number[]): Promise<Work> {
+  const runs: { scripts: Profiler.ScriptCoverage[]; walked: number }[] = [];
+  for (const n of sizes) {
+    const fn = setup(n);
+    takeCounts(); // reading the counters also resets them, which drops the setup work
+    const walked = await walk(fn);
+    runs.push({ scripts: takeCounts(), walked });
+  }
+  const last = runs[runs.length - 1];
+  const block = busiest(last.scripts);
+  const inBuiltins = last.walked > (block?.count ?? 0);
+  const steps = runs.map((r) => (inBuiltins ? r.walked : block ? countAt(r.scripts, block) : 0));
+
+  let where = "";
+  if (inBuiltins) {
+    // Finding the caller is slow, so only do it once the built-ins are known to matter.
+    const sites = new Map<string, number>();
+    await walk(setup(sizes[sizes.length - 1]), sites);
+    let top = 0;
+    for (const [at, n] of sites) if (n > top) [top, where] = [n, at];
+  } else if (block) {
+    where = lineOfBlock(block);
+  }
+  return {
+    ...fitGrowth(sizes.map((n, i) => ({ n, t: Math.max(1, steps[i]) }))),
+    steps,
+    ...describe(where),
+  };
+}
