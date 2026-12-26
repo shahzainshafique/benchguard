@@ -36,14 +36,14 @@ jobs:
         run: |
           git checkout --detach ${{ github.event.pull_request.base.sha }}
           npm ci
-          node example/realworld/enrichOrders.bench.ts \
+          npx tsx example/realworld/enrichOrders.bench.ts \
             --update --baseline "$RUNNER_TEMP/baseline.json"
 
       - name: Measure this PR against it
         run: |
           git checkout --detach ${{ github.event.pull_request.head.sha }}
           npm ci
-          node example/realworld/enrichOrders.bench.ts \
+          npx tsx example/realworld/enrichOrders.bench.ts \
             --baseline "$RUNNER_TEMP/baseline.json" --threshold 0.25
 
 # The baseline lives in $RUNNER_TEMP, outside the working tree, so `git checkout`
