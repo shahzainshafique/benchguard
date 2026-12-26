@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bold, dim, green, red, yellow } from "./color.js";
@@ -18,6 +18,8 @@ export function scan(): number {
     console.log(dim("\n  running your tests..."));
     const r = spawnSync("npm test", {
       shell: true,
+      // Jest reports full paths. Started from a link or a Windows short path (RUNNER~1), ours would never match.
+      cwd: realpathSync.native(process.cwd()),
       encoding: "utf8",
       maxBuffer: 1 << 28,
       env: {

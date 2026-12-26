@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -14,7 +14,7 @@ writeFileSync(join(root, "tool", "package.json"), '{"type":"module"}');
 
 const jest = resolve("node_modules/jest/bin/jest.js");
 
-function scan(name: string, files: Record<string, string>, jestArgs = "--runInBand", extra: NodeJS.ProcessEnv = {}) {
+function scan(name: string, files: Record<string, string>, jestArgs = "--runInBand", extra: NodeJS.ProcessEnv = {}, cwd = join(root, name)) {
   const dir = join(root, name);
   files["package.json"] = JSON.stringify({ scripts: { test: `node "${jest}" ${jestArgs}` } });
   for (const [path, text] of Object.entries(files)) {
@@ -24,7 +24,7 @@ function scan(name: string, files: Record<string, string>, jestArgs = "--runInBa
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) if (/^(CI|NODE_OPTIONS|NODE_TEST_CONTEXT|GITHUB_.*|npm_.*)$/i.test(k)) delete env[k];
   Object.assign(env, extra);
-  const r = spawnSync(process.execPath, [join(root, "tool", "cli.js"), "scan"], { cwd: dir, env, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [join(root, "tool", "cli.js"), "scan"], { cwd, env, encoding: "utf8" });
   return { dir, status: r.status, out: r.stdout + r.stderr };
 }
 
@@ -127,6 +127,13 @@ test("scan: running out of time is never reported as all clear", () => {
   const { out } = scan("hurried", files, "--runInBand", { BENCHGUARD_FILE_BUDGET_MS: "0" });
   assert.match(out, /ran out of time/);
   assert.doesNotMatch(out, /✓/);
+});
+
+test("scan: works from a folder that has a second name, like a link or a Windows short path", () => {
+  const link = join(root, "link");
+  symlinkSync(join(root, "linked"), link, "junction");
+  const files = { "lib/slots.js": SLOTS, "lib/tax.js": TAX, "tests/slots.test.js": SLOTS_TEST };
+  assert.match(scan("linked", files, "--runInBand", {}, link).out, /✗ lib\/slots\.js:6\s+O\(n²\)/);
 });
 
 test("scan: failing tests are reported, not scanned", () => {
