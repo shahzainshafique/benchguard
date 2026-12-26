@@ -14,6 +14,7 @@ import { fitGrowth, type BenchFn, type Work } from "./index.js";
  */
 
 let session: Session | undefined;
+let debugging = false;
 
 function post<T>(method: string, params?: object): T {
   let out: T | undefined;
@@ -37,10 +38,8 @@ export function startCounting(): void {
   if (session) return;
   session = new Session();
   session.connect();
-  // Needed to find line numbers. Stays on: turning it off wipes the step counters, with no error.
-  post("Debugger.enable");
-  post("Debugger.setSkipAllPauses", { skip: true });
   post("Profiler.enable");
+  // Never stop it, not even to start again: V8 reuses compiled code, which has lost its counters by then.
   post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
 }
 
@@ -64,50 +63,68 @@ const WALKS: Record<string, Walk> = {
 };
 const indexOf = Array.prototype.indexOf;
 
-/** Run fn once and add up the items walked inside built-ins. With `sites`, also note which line asked. */
-async function walk(fn: BenchFn, sites?: Map<string, number>): Promise<number> {
-  let total = 0;
+/**
+ * Wrap the built-ins on an Array.prototype and report the items each call walks.
+ * Returns the undo. `caller()` finds the line that asked, which is slow.
+ */
+export function patchWalks(prototype: unknown[], onWalk: (steps: number, caller: () => string) => void): () => void {
   let busy = false; // finding the caller uses these same array methods
-  const proto = Array.prototype as unknown as Record<string, Function>;
+  const proto = prototype as unknown as Record<string, Function>;
   const originals = Object.keys(WALKS).map((name) => [name, proto[name]] as const);
   const define = (name: string, value: Function) =>
     Object.defineProperty(proto, name, { value, configurable: true, writable: true, enumerable: false });
   for (const [name, original] of originals) {
-    define(name, function (this: ArrayLike<unknown>, ...args: unknown[]) {
+    const wrapper = function (this: ArrayLike<unknown>, ...args: unknown[]) {
       const result = Reflect.apply(original, this, args);
       if (busy) return result;
       const steps = WALKS[name](this, args, result);
-      total += steps;
-      if (sites && steps > 0) {
+      if (steps > 0) {
         busy = true;
-        const where = callerOf();
-        busy = false;
-        sites.set(where, (sites.get(where) ?? 0) + steps);
+        try {
+          onWalk(steps, () => callerOf(wrapper));
+        } finally {
+          busy = false;
+        }
       }
       return result;
-    });
+    };
+    define(name, wrapper);
   }
+  return () => {
+    for (const [name, original] of originals) define(name, original);
+  };
+}
+
+/** Run fn once and add up the items walked inside built-ins. With `sites`, also note which line asked. */
+async function walk(fn: BenchFn, sites?: Map<string, number>): Promise<number> {
+  let total = 0;
+  const undo = patchWalks(Array.prototype, (steps, caller) => {
+    total += steps;
+    if (!sites) return;
+    const where = caller();
+    sites.set(where, (sites.get(where) ?? 0) + steps);
+  });
   try {
     await fn();
   } finally {
-    for (const [name, original] of originals) define(name, original);
+    undo();
   }
   return total;
 }
 
-/** "file:line" of the nearest stack frame that isn't this file or Node itself. */
-function callerOf(): string {
-  const self = fileURLToPath(import.meta.url);
-  for (const frame of (new Error().stack ?? "").split("\n")) {
+/** "file:line" of the code that called `wrapper`, skipping frames inside Node itself. */
+function callerOf(wrapper: Function): string {
+  const trace: { stack?: string } = {};
+  Error.captureStackTrace(trace, wrapper);
+  for (const frame of (trace.stack ?? "").split("\n")) {
     const m = /((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/.exec(frame);
     if (!m) continue;
-    const path = toPath(m[1]);
-    if (path !== self) return `${path}:${m[2]}`;
+    return `${toPath(m[1])}:${m[2]}`;
   }
   return "";
 }
 
-function toPath(url: string): string {
+export function toPath(url: string): string {
   return url.startsWith("file:") ? fileURLToPath(url.replace(/[?#].*$/, "")) : url;
 }
 
@@ -117,12 +134,12 @@ interface Block {
   count: number;
 }
 
-const takeCounts = () =>
+export const takeCounts = () =>
   post<Profiler.TakePreciseCoverageReturnType>("Profiler.takePreciseCoverage").result.filter(
     (s) => /^(file:|\/|[A-Za-z]:[\\/])/.test(s.url) && s.url !== import.meta.url,
   );
 
-function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
+export function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
   let top: Block | undefined;
   for (const script of scripts)
     for (const f of script.functions)
@@ -132,7 +149,7 @@ function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
 }
 
 /** V8 folds a block into its parent when both ran equally often, so look up the innermost range around it. */
-function countAt(scripts: Profiler.ScriptCoverage[], block: Block): number {
+export function countAt(scripts: Profiler.ScriptCoverage[], block: Block): number {
   let size = Infinity;
   let count = 0;
   for (const f of scripts.find((s) => s.scriptId === block.script.scriptId)?.functions ?? [])
@@ -145,11 +162,17 @@ function countAt(scripts: Profiler.ScriptCoverage[], block: Block): number {
 }
 
 /** "file:line" in the original source, through an inline source map if there is one (tsx adds them). */
-function lineOfBlock(block: Block): string {
+export function lineOfBlock(block: Block): string {
+  // Stays on once enabled: turning it off wipes the step counters, with no error.
+  if (!debugging) {
+    post("Debugger.enable");
+    post("Debugger.setSkipAllPauses", { skip: true });
+    debugging = true;
+  }
   const { scriptSource } = post<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId: block.script.scriptId });
   const before = scriptSource.slice(0, block.offset).split("\n");
   let line = before.length;
-  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)\s*$/.exec(scriptSource);
+  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)/.exec(scriptSource);
   if (map) {
     const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(
       line - 1,
@@ -161,7 +184,7 @@ function lineOfBlock(block: Block): string {
 }
 
 /** Turn an absolute "file:line" into a short one plus the code on that line. */
-function describe(where: string): { line?: string; code?: string } {
+export function describe(where: string): { line?: string; code?: string } {
   const m = /^(.*):(\d+)$/.exec(where);
   if (!m) return {};
   const line = `${relative(process.cwd(), m[1]).replace(/\\/g, "/")}:${m[2]}`;

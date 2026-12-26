@@ -150,6 +150,29 @@ happens in a separate run first, so each bench file runs twice. Work inside
 sorting, regular expressions and `...` copies isn't counted, only timed. The
 counting idea comes from [trend-prof](https://doi.org/10.1145/1287624.1287681) (2007).
 
+## No benchmarks? Scan your tests
+
+If your project uses Jest, there's nothing to write:
+
+```
+npx benchguard scan
+```
+
+It runs your tests, calls the same functions again with longer lists, and names
+the lines whose work grows much faster than the data:
+
+```
+  ✗ lib/schedule.js:64   O(n²)
+      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
+      200 items      20,100 steps
+      20,000 items   about 201,000,000 steps
+```
+
+A finding is a question, not a verdict: if that list never gets long, ignore it.
+The scan never fails your build. While it calls your functions, writing files,
+starting processes and using the network or a database are blocked. Async
+functions and class methods are skipped for now.
+
 ## Benchmark your own code
 
 Swap the starter for a function your app actually runs a lot. A bench file is a

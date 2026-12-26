@@ -6,12 +6,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitArgs } from "./index.js";
 import { bold, dim, yellow } from "./color.js";
+import { scan } from "./scan.js";
 
 const HELP = `benchguard: fail CI when your code gets slower
 
   npx benchguard init          create a starter benchmark and a GitHub workflow
   npx benchguard               run every *.bench.* file in ./bench
   npx benchguard <files...>    run specific bench files
+  npx benchguard scan          no benchmarks needed: run your Jest tests with longer
+                               lists and name the lines that get slow
 
   The first run records a baseline. Every run after that compares against it.
   TypeScript bench files run through tsx when your project has it installed.
@@ -244,6 +247,8 @@ if (args[0] === "--help" || args[0] === "-h") {
   console.log(HELP);
 } else if (args[0] === "init") {
   process.exitCode = init();
+} else if (args[0] === "scan") {
+  process.exitCode = scan();
 } else {
   process.exitCode = await runAll(args);
 }
