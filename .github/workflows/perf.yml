@@ -7,6 +7,20 @@ on: [pull_request]
 # baseline recorded on someone's laptop. Both numbers come from this one CPU.
 
 jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+
   bench:
     runs-on: ubuntu-latest
     steps:
@@ -22,14 +36,14 @@ jobs:
         run: |
           git checkout --detach ${{ github.event.pull_request.base.sha }}
           npm ci
-          node example/realworld/enrichOrders.bench.ts \
+          npx tsx example/realworld/enrichOrders.bench.ts \
             --update --baseline "$RUNNER_TEMP/baseline.json"
 
       - name: Measure this PR against it
         run: |
           git checkout --detach ${{ github.event.pull_request.head.sha }}
           npm ci
-          node example/realworld/enrichOrders.bench.ts \
+          npx tsx example/realworld/enrichOrders.bench.ts \
             --baseline "$RUNNER_TEMP/baseline.json" --threshold 0.25
 
 # The baseline lives in $RUNNER_TEMP, outside the working tree, so `git checkout`
