@@ -289,8 +289,9 @@ test("compareOne: a messy growth fit never fails the build on its own", () => {
 });
 
 test("scale: measures a real linear and a real quadratic function", async () => {
-  const sum = (a: number[]) => { let s = 0; for (const x of a) s += x; return s; };
-  const pairs = (a: number[]) => { let s = 0; for (const x of a) for (const y of a) s += x ^ y; return s; };
+  // ^= not +=: a total past 2^31 makes V8 drop its integer loop mid-curve, which reads as fake growth.
+  const sum = (a: number[]) => { let s = 0; for (const x of a) s ^= x; return s; };
+  const pairs = (a: number[]) => { let s = 0; for (const x of a) for (const y of a) s ^= x ^ y; return s; };
   const path = join(mkdtempSync(join(tmpdir(), "benchguard-")), "baseline.json");
   reset();
   const sizes = [200, 400, 800, 1600];
