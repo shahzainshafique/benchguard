@@ -20,6 +20,12 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
+      # Jest 26 and older work differently inside, and plenty of projects still use them.
+      - name: Scan tests again with an old Jest
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/jest26" --no-audit --no-fund jest@26
+          JEST_BIN="$RUNNER_TEMP/jest26/node_modules/jest/bin/jest.js" npx tsx src/scan.test.ts
 
   bench:
     runs-on: ubuntu-latest

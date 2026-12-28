@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import Module from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -12,11 +13,14 @@ const tsc = spawnSync(process.execPath, ["node_modules/typescript/bin/tsc", "--o
 assert.equal(tsc.status, 0, tsc.stdout);
 writeFileSync(join(root, "tool", "package.json"), '{"type":"module"}');
 
-const jest = resolve("node_modules/jest/bin/jest.js");
+// CI also points this at an old Jest.
+const jest = process.env.JEST_BIN ?? resolve("node_modules/jest/bin/jest.js");
+const mocha = `node "${resolve("node_modules/mocha/bin/mocha.js")}"`;
 
-function scan(name: string, files: Record<string, string>, jestArgs = "--runInBand", extra: NodeJS.ProcessEnv = {}, cwd = join(root, name)) {
+/** `args` is what to pass to Jest, or a whole other test command. */
+function scan(name: string, files: Record<string, string>, args = "--runInBand", extra: NodeJS.ProcessEnv = {}, cwd = join(root, name)) {
   const dir = join(root, name);
-  files["package.json"] = JSON.stringify({ scripts: { test: `node "${jest}" ${jestArgs}` } });
+  files["package.json"] ??= JSON.stringify({ scripts: { test: args.startsWith("--") ? `node "${jest}" ${args}` : args } });
   for (const [path, text] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), text);
@@ -136,12 +140,117 @@ test("scan: works from a folder that has a second name, like a link or a Windows
   assert.match(scan("linked", files, "--runInBand", {}, link).out, /✗ lib\/slots\.js:6\s+O\(n²\)/);
 });
 
-test("scan: failing tests are reported, not scanned", () => {
-  const { status, out } = scan("failing", { "lib/slots.js": SLOTS, "lib/tax.js": TAX, "tests/a.test.js": SLOTS_TEST + "test('broken', () => expect(1).toBe(2));\n" });
+test("scan: a failing test doesn't stop the scan, but is never an all clear", () => {
+  const broken = "test('broken', () => expect(1).toBe(2));\n";
+  const slow = scan("failing", { "lib/slots.js": SLOTS, "lib/tax.js": TAX, "tests/a.test.js": SLOTS_TEST + broken });
+  assert.equal(slow.status, 0, slow.out);
+  assert.match(slow.out, /✗ lib\/slots\.js:6\s+O\(n²\)/);
+  assert.match(slow.out, /some of your tests failed/);
+
+  const clean = scan("failing-clean", { "lib/tax.js": "exports.all = (ps) => ps.map((p) => p * 2);\n", "tests/a.test.js": "const t = require('../lib/tax');\ntest('all', () => expect(t.all([1])).toEqual([2]));\n" + broken });
+  assert.match(clean.out, /isn't an all clear/);
+  assert.doesNotMatch(clean.out, /✓/);
+});
+
+test("scan: shows the test output when nothing could be checked", () => {
+  const { status, out } = scan("broken", { "tests/a.test.js": "test('broken', () => expect(1).toBe(2));\n" });
   assert.equal(status, 1);
-  assert.match(out, /tests failed/);
   assert.match(out, /broken/);
-  assert.doesNotMatch(out, /O\(n²\)/);
+  assert.match(out, /nothing was checked/);
+});
+
+test("scan: code that waits can't get past the block", () => {
+  const later = `const fs = require("fs");
+const save = (list) => fs.writeFileSync("late-" + list.length + ".txt", "x");
+exports.timer = (list) => void setTimeout(() => save(list), 0);
+exports.immediate = (list) => void setImmediate(() => save(list));
+exports.tick = (list) => void process.nextTick(() => save(list));
+`;
+  const t = `const l = require("../lib/later");
+test("waits", async () => { l.timer([1, 2]); l.immediate([1, 2]); l.tick([1, 2]); await new Promise((r) => setTimeout(r, 50)); });
+`;
+  const { dir, out } = scan("later-writes", { "lib/later.js": later, "tests/a.test.js": t });
+  assert.match(out, /Nothing could be checked/);
+  assert.doesNotMatch(out, /✓/);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("late-")), ["late-2.txt"]);
+});
+
+const PLAIN_TEST = `const assert = require("assert");
+const s = require("../lib/slots");
+const { it } = globalThis.it ? globalThis : require("node:test");
+it("dayTimes", () => {
+  assert.deepEqual(s.dayTimes({ appointments: [{ id: "a", day: 1, time: "9" }, { id: "b", day: 1, time: "10" }] }, 1), ["9", "10"]);
+});
+it("save", () => assert.deepEqual(s.save([1, 2]), [1, 2]));
+`;
+
+for (const [name, command] of [["mocha", `${mocha} tests/*.js`], ["node-test", "node --test"]]) {
+  test(`scan: follows other test runners (${name})`, () => {
+    const { dir, status, out } = scan(name, { "lib/slots.js": SLOTS, "lib/tax.js": TAX, "tests/slots.test.js": PLAIN_TEST }, command);
+    assert.equal(status, 0, out);
+    assert.match(out, /✗ lib\/slots\.js:6\s+O\(n²\)/);
+    assert.match(out, /20,100 steps/);
+    assert.doesNotMatch(out, /tests failed/);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("saved-")), ["saved-2.txt"]);
+  });
+}
+
+const MODULES = {
+  "lib/unique.mjs": `import { url } from "./db.mjs";
+export let calls = 0;
+export const unique = (xs) => {
+  calls++;
+  return xs.filter((x, i) => xs.findIndex((y) => y === x) === i);
+};
+export default function without(xs, ys) {
+  return xs.filter((x) => !ys.includes(x));
+}
+export { url };
+`,
+  "lib/db.mjs": 'export const url = process.env.TEST_DB ?? "the real database";\n',
+  "lib/index.mjs": 'export * from "./unique.mjs";\nexport { default as without } from "./unique.mjs";\n',
+};
+
+test("scan: ES modules still load in the same order and keep their live values", { skip: !("registerHooks" in Module) }, () => {
+  const t = `import "./setup.mjs";
+import assert from "node:assert";
+import { test } from "node:test";
+import { url, calls, unique, without as fromIndex } from "../lib/index.mjs";
+import without from "../lib/unique.mjs";
+import * as all from "../lib/unique.mjs";
+test("setup ran before the code under test", () => assert.equal(url, "a test database"));
+test("unique", () => {
+  assert.deepEqual(unique([1, 1, 2]), [1, 2]);
+  assert.deepEqual(without([1, 2], [1]), [2]);
+  assert.deepEqual(fromIndex([1, 2], [1]), [2]);
+  assert.equal(all.calls, 1);
+});
+`;
+  const files = { ...MODULES, "tests/setup.mjs": 'process.env.TEST_DB = "a test database";\n', "tests/a.test.mjs": t };
+  const { status, out } = scan("modules", files, "node --test tests/a.test.mjs");
+  assert.equal(status, 0, out);
+  assert.match(out, /✗ lib\/unique\.mjs:5\s+O\(n²\)/);
+  assert.match(out, /✗ lib\/unique\.mjs:8\s+O\(n²\)/);
+  assert.match(out, /found by growing xs and ys in without\(\)/);
+  assert.doesNotMatch(out, /tests failed/);
+});
+
+test("scan: a test can require() an ES module", { skip: !("registerHooks" in Module) }, () => {
+  const t = `const assert = require("node:assert");
+const { test } = require("node:test");
+const m = require("../lib/unique.mjs");
+test("unique", () => { assert.deepEqual(m.unique([1, 1]), [1]); assert.equal(m.calls, 1); });
+`;
+  const { out } = scan("require-esm", { ...MODULES, "tests/a.test.cjs": t }, "node --test tests/a.test.cjs");
+  assert.match(out, /✗ lib\/unique\.mjs:5\s+O\(n²\)/);
+  assert.doesNotMatch(out, /tests failed/);
+});
+
+test("scan: says so when it can't follow the test runner", () => {
+  const { status, out } = scan("unknown", {}, 'node -e "0"');
+  assert.equal(status, 0);
+  assert.match(out, /couldn't follow your tests/);
+  assert.doesNotMatch(out, /✓/);
 });
 
 test("guard: blocks writes while replaying, even through functions and sockets the code already holds", async () => {
