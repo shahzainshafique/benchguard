@@ -152,7 +152,7 @@ counting idea comes from [trend-prof](https://doi.org/10.1145/1287624.1287681) (
 
 ## No benchmarks? Scan your tests
 
-If your project uses Jest, there's nothing to write:
+If your project has tests, there's nothing to write:
 
 ```
 npx benchguard scan
@@ -168,10 +168,14 @@ the lines whose work grows much faster than the data:
       20,000 items   about 201,000,000 steps
 ```
 
+It works with Jest, Mocha, Jasmine, tape, AVA and `node --test`. Vitest and Bun
+aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
+
 A finding is a question, not a verdict: if that list never gets long, ignore it.
-The scan never fails your build. While it calls your functions, writing files,
-starting processes and using the network or a database are blocked. Async
-functions and class methods are skipped for now.
+The scan never fails your build, and a failing test doesn't stop it. While it
+calls your functions, writing files, starting processes, timers and using the
+network or a database are blocked. Async functions and class methods are
+skipped for now.
 
 ## Benchmark your own code
 

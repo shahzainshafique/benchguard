@@ -5,6 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
+import timers from "node:timers";
 
 /**
  * Replaying a function with made-up data must not touch anything real: no
@@ -13,7 +14,8 @@ import net from "node:net";
  * The wrappers go in before the project loads and check a flag on each call.
  * Blocking later would miss code that already holds `const { writeFile } = fs`,
  * and a database connection the tests opened, which is why writing to a socket
- * is blocked and not just opening one.
+ * is blocked and not just opening one. Timers are blocked too: they would run
+ * their code after the replay, when nothing is blocked any more.
  */
 let replaying = false;
 let installed = false;
@@ -22,6 +24,8 @@ const FS = [
   "appendFile", "chmod", "chown", "copyFile", "cp", "createWriteStream", "link", "mkdir", "mkdtemp", "open", "rename",
   "rm", "rmdir", "symlink", "truncate", "ftruncate", "unlink", "utimes", "write", "writev", "writeFile",
 ];
+
+const TIMERS = ["setTimeout", "setInterval", "setImmediate"];
 
 function wrap(owner: object, names: string[]): void {
   const target = owner as Record<string, unknown>;
@@ -47,7 +51,9 @@ export function installGuard(): void {
   wrap(https, ["request", "get"]);
   wrap(net.Socket.prototype, ["connect", "write", "end", "destroy"]);
   wrap(dgram.Socket.prototype, ["send"]);
-  wrap(process, ["exit", "kill", "abort", "chdir"]);
+  wrap(process, ["exit", "kill", "abort", "chdir", "nextTick"]);
+  wrap(globalThis, [...TIMERS, "queueMicrotask"]);
+  wrap(timers, TIMERS);
   syncBuiltinESMExports();
 }
 

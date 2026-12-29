@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import Module from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bold, dim, green, red, yellow } from "./color.js";
@@ -28,26 +29,38 @@ export function scan(): number {
         BENCHGUARD_SCAN_OUT: out,
       },
     });
-    if (r.status !== 0) {
-      console.error(`${r.stdout}${r.stderr}`.trim().split("\n").slice(-40).join("\n"));
-      console.error(red("\n✗ Your tests failed, so nothing was checked. Fix them and run this again."));
-      return 1;
-    }
+    const failed = r.status !== 0;
     const rows = readdirSync(out).flatMap((f) =>
       readFileSync(join(out, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Row),
     );
-    if (!rows.length) {
-      console.log("\n  Nothing to check: no test passed a list to your code. Only Jest is supported so far.");
+    if (rows.some((x) => "checked" in x || "skipped" in x || "unfinished" in x)) {
+      report(rows, failed);
       return 0;
     }
-    report(rows);
+    if (failed) {
+      console.error(`${r.stdout}${r.stderr}`.trim().split("\n").slice(-40).join("\n"));
+      console.error(red("\n✗ `npm test` failed before any test passed a list to your code, so nothing was checked."));
+      return 1;
+    }
+    console.log(`\n  Nothing was checked: ${whyNothing(rows)}`);
     return 0;
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
 }
 
-function report(rows: Row[]): void {
+/** Never let "couldn't look" read like "nothing wrong". */
+function whyNothing(rows: Row[]): string {
+  for (const x of rows) if ("unsupported" in x) return `${x.unsupported} isn't supported.`;
+  if (rows.length)
+    return (
+      "no test passed a list straight to one of your functions." +
+      ("registerHooks" in Module ? "" : " Tests written as ES modules also need Node 22.15 or newer.")
+    );
+  return "benchguard couldn't follow your tests. It works with Jest, Mocha, Jasmine, tape, AVA and node --test, but not Vitest or Bun yet.";
+}
+
+function report(rows: Row[], failed: boolean): void {
   const byLine = new Map<string, Finding>();
   for (const r of rows)
     if ("finding" in r && r.finding.steps > (byLine.get(r.finding.line)?.steps ?? 0)) byLine.set(r.finding.line, r.finding);
@@ -69,9 +82,16 @@ function report(rows: Row[]): void {
   const n = byLine.size;
   const head = n
     ? `${n} ${n === 1 ? "line" : "lines"} to look at.`
-    : unfinished.length
+    : unfinished.length || failed
       ? "Nothing found so far, but this isn't an all clear."
-      : green("✓ No lines that blow up as your data grows.");
+      : checked
+        ? green("✓ No lines that blow up as your data grows.")
+        : "Nothing could be checked.";
   console.log(`  ${head} ${dim(`${checked} functions checked, ${skipped} skipped (async, or failed on longer lists).`)}`);
   if (unfinished.length) console.log(yellow(`  ! ran out of time on ${unfinished.length}: ${unfinished.slice(0, 8).join(", ")}`));
+  if (failed)
+    console.log(
+      yellow("  ! some of your tests failed, so code they didn't reach wasn't checked. If they pass on their own, they\n") +
+        yellow("    probably have a time limit: counting steps makes everything slower."),
+    );
 }

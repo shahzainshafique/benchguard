@@ -13,6 +13,9 @@ import { fitGrowth, type BenchFn, type Work } from "./index.js";
  * Aiken and Wilkerson, 2007), which did it for C programs.
  */
 
+/** Read once: tests sometimes move to another folder. */
+const root = process.cwd();
+
 let session: Session | undefined;
 let debugging = false;
 
@@ -187,7 +190,7 @@ export function lineOfBlock(block: Block): string {
 export function describe(where: string): { line?: string; code?: string } {
   const m = /^(.*):(\d+)$/.exec(where);
   if (!m) return {};
-  const line = `${relative(process.cwd(), m[1]).replace(/\\/g, "/")}:${m[2]}`;
+  const line = `${relative(root, m[1]).replace(/\\/g, "/")}:${m[2]}`;
   try {
     return { line, code: readFileSync(m[1], "utf8").split("\n")[Number(m[2]) - 1]?.trim().slice(0, 100) };
   } catch {

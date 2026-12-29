@@ -13,8 +13,8 @@ const HELP = `benchguard: fail CI when your code gets slower
   npx benchguard init          create a starter benchmark and a GitHub workflow
   npx benchguard               run every *.bench.* file in ./bench
   npx benchguard <files...>    run specific bench files
-  npx benchguard scan          no benchmarks needed: run your Jest tests with longer
-                               lists and name the lines that get slow
+  npx benchguard scan          no benchmarks needed: run your tests with longer lists
+                               and name the lines that get slow
 
   The first run records a baseline. Every run after that compares against it.
   TypeScript bench files run through tsx when your project has it installed.
