@@ -30,7 +30,7 @@ export function scan(): number {
       },
     });
     const failed = r.status !== 0;
-    const rows = readdirSync(out).flatMap((f) =>
+    const rows = readdirSync(out).filter((f) => f.endsWith(".jsonl")).flatMap((f) =>
       readFileSync(join(out, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Row),
     );
     if (rows.some((x) => "checked" in x || "skipped" in x || "unfinished" in x)) {

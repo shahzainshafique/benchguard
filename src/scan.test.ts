@@ -340,6 +340,60 @@ test("unique", () => { assert.deepEqual(m.unique([1, 1]), [1]); assert.equal(m.c
   assert.doesNotMatch(out, /tests failed/);
 });
 
+for (const [name, command] of [["jest", "--runInBand"], ["mocha", `${mocha} tests/*.js`]])
+  test(`scan: what a replay leaves running stays blocked (${name})`, () => {
+    const { dir, status, out } = scan(`late-${name}`, {
+      // Only with a long list do these touch a promise, so the tests' own calls look harmless.
+      "lib/late.js": `const fs = require("fs");
+exports.save = (list) => { if (list.length > 9) Promise.resolve().then(() => fs.writeFileSync("late.txt", "x")); };
+exports.fail = (list) => { if (list.length > 9) Promise.reject(new Error("late")); };
+exports.wait = (list) => { if (list.length > 9) return new Promise((done) => setTimeout(done, 1)); };
+`,
+      "tests/a.test.js": `const late = require("../lib/late");
+it("late", () => { late.save([1]); late.fail([1]); late.wait([1]); });
+`,
+      "tests/b.test.js": 'it("waits", () => new Promise((done) => setTimeout(done, 100)));\n',
+    }, command);
+    assert.equal(status, 0, out);
+    assert.match(out, /0 functions checked, 3 skipped/);
+    assert.doesNotMatch(out, /tests failed/);
+    assert.equal(existsSync(join(dir, "late.txt")), false);
+  });
+
+test("scan: test files in separate processes share the work", () => {
+  const files = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`tests/${i}.test.js`, `const { sum } = require("../lib/sum");
+require("node:test")("sum", () => { sum([1, 2]); });
+process.on("exit", () => sum.report());
+`]));
+  const { dir, out } = scan("share", {
+    ...files,
+    "lib/sum.js": `let calls = 0;
+class Sum { static add(list) { calls++; return list.length; } }
+exports.sum = Object.assign((list) => Sum.add(list), { report: () => require("fs").appendFileSync("calls.txt", calls + "\\n") });
+exports.Sum = Sum;
+`,
+  }, "node --test");
+  const calls = readFileSync(join(dir, "calls.txt"), "utf8").trim().split("\n").map(Number);
+  assert.equal(calls.length, 20);
+  assert.equal(calls.filter((n) => n > 1).length, 12, out); // the rest only ran the test's own call
+});
+
+test("scan: a function that runs out of time doesn't hold up the others", () => {
+  const { status, out } = scan("endless", {
+    "lib/endless.js": `exports.endless = (list) => { while (list.length > 9); return list; };
+exports.unique = (list) => list.filter((x, i) => {
+  return list.indexOf(x) === i;
+});
+`,
+    "tests/a.test.js": `const { endless, unique } = require("../lib/endless");
+it("both", () => { endless(["a"]); unique(["a", "b"]); });
+`,
+  }, `${mocha} tests/*.js`);
+  assert.equal(status, 0, out);
+  assert.match(out, /lib\/endless\.js:3\s+O\(n²\)/);
+  assert.match(out, /ran out of time on 1: endless/);
+});
+
 test("scan: says so when it can't follow the test runner", () => {
   const { status, out } = scan("unknown", {}, 'node -e "0"');
   assert.equal(status, 0);

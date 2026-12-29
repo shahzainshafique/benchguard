@@ -1,11 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import childProcess from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
-import http from "node:http";
-import https from "node:https";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import timers from "node:timers";
+import { promiseHooks } from "node:v8";
 
 /**
  * Replaying a function with made-up data must not touch anything real: no
@@ -19,6 +19,8 @@ import timers from "node:timers";
  */
 let replaying = false;
 let installed = false;
+/** Set for everything a replay starts, so code that carries on later, after an `await`, is still blocked then. */
+const inside = new AsyncLocalStorage<true>();
 
 const FS = [
   "appendFile", "chmod", "chown", "copyFile", "cp", "createWriteStream", "link", "mkdir", "mkdtemp", "open", "rename",
@@ -35,6 +37,8 @@ function wrap(owner: object, names: string[]): void {
     target[name] = new Proxy(original, {
       apply(fn, self, args) {
         if (replaying) throw new Error(`benchguard: ${name} is blocked during replay`);
+        // Later there's nobody left to catch an error, so do nothing at all.
+        if (inside.getStore()) return;
         return Reflect.apply(fn, self, args);
       },
     });
@@ -47,8 +51,10 @@ export function installGuard(): void {
   wrap(fs, FS.flatMap((name) => [name, `${name}Sync`]));
   wrap(fs.promises, FS);
   wrap(childProcess, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]);
-  wrap(http, ["request", "get"]);
-  wrap(https, ["request", "get"]);
+  // Importing these also loads all of fetch and WebSocket, which takes as long as starting Node. Requiring them doesn't.
+  const require = createRequire(import.meta.url);
+  wrap(require("node:http"), ["request", "get"]);
+  wrap(require("node:https"), ["request", "get"]);
   wrap(net.Socket.prototype, ["connect", "write", "end", "destroy"]);
   wrap(dgram.Socket.prototype, ["send"]);
   wrap(process, ["exit", "kill", "abort", "chdir", "nextTick"]);
@@ -61,8 +67,34 @@ export function installGuard(): void {
 export function guard<T>(run: () => T): T {
   replaying = true;
   try {
-    return run();
+    return inside.run(true, run);
   } finally {
     replaying = false;
   }
+}
+
+let adding = false;
+let staying = false;
+
+/**
+ * Calls back when guarded code makes a promise. If one of those fails later,
+ * nobody is waiting for it, and Node would end the project's test run. So each
+ * gets a handler, and once there has been one, so do those that come after.
+ */
+export function onPromise(seen: () => void): () => void {
+  let any = false;
+  let done = false;
+  const stop = promiseHooks.onInit((promise) => {
+    if (adding || !inside.getStore()) return;
+    any = true;
+    if (!done) seen();
+    adding = true;
+    Promise.prototype.then.call(promise, undefined, () => {});
+    adding = false;
+  }) as unknown as () => void;
+  return () => {
+    done = true;
+    if (!any || staying) stop();
+    else staying = true;
+  };
 }
