@@ -171,6 +171,56 @@ the lines whose work grows much faster than the data:
 It works with Jest, Mocha, Jasmine, tape, AVA and `node --test`. Vitest and Bun
 aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
 
+### Only what your pull request made slow
+
+```
+npx benchguard scan --since main
+```
+
+```
+  ✗ lib/schedule.js:64   O(n²)
+      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
+      200 items      20,100 steps, was 200
+      20,000 items   about 201,000,000 steps
+
+  This change makes 1 line slow on long lists. 3 lines were already slow before.
+```
+
+Lines that were slow already stay out of it. When a slow line runs code you
+changed, benchguard makes a temporary copy of the old version, repeats the same
+calls there, and compares the steps. Your branch and your files aren't touched.
+If nothing but docs or tests changed, it doesn't run at all.
+
+On GitHub it posts one comment on the pull request, and only when there's
+something to say. `npx benchguard init` adds it to the workflow, or add it to
+your own:
+
+```yaml
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # it needs the old version too
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx benchguard scan --since ${{ github.event.pull_request.base.sha }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The old version runs with the packages you have installed now. If it can't run
+that way, benchguard says it couldn't compare, and doesn't comment.
+
+### What it can and can't tell
+
 A finding is a question, not a verdict: if that list never gets long, ignore it.
 The scan never fails your build, and a failing test doesn't stop it. While it
 calls your functions, writing files, starting processes, timers and using the
@@ -426,6 +476,8 @@ run `npm run demo:check`. Watch it catch you.
 npx benchguard init           # create a starter benchmark and a GitHub workflow
 npx benchguard                # run every *.bench.* file in ./bench
 npx benchguard <files...>     # run specific bench files
+npx benchguard scan           # no benchmarks: name the lines that get slow, using your tests
+npx benchguard scan --since main   # only the ones your change made slow
 npx benchguard --help
 ```
 
