@@ -1,6 +1,6 @@
 {
   "name": "benchguard",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Catch performance regressions in CI. Fails the build when a change makes your code meaningfully slower or turns O(n) into O(n²), adjusted for machine speed.",
   "type": "module",
   "main": "./dist/index.js",
