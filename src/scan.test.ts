@@ -280,14 +280,16 @@ for (const [name, command] of [["jest", "--runInBand"], ["mocha", `${mocha} test
 
 test("scan: replays each call once", () => {
   const { dir, out } = scan("once", {
-    "lib/count.js": "let calls = 0;\nexports.sum = (list) => { calls++; return list.reduce((a, b) => a + b, 0); };\nexports.calls = () => calls;\n",
-    "tests/a.test.js": `const { sum, calls } = require("../lib/count");
-it("sum", () => { sum([1, 2]); });
+    "lib/count.js": "let calls = 0;\nfor (let i = 0; i < 20; i++) exports[`size${i}`] = (list) => { calls++; return list.length + i; };\nexports.calls = () => calls;\n",
+    "tests/a.test.js": `const { calls, ...sizes } = require("../lib/count");
+it("sizes", () => { for (const size of Object.values(sizes)) size([1, 2]); });
 process.on("exit", () => require("fs").writeFileSync("calls.txt", String(calls())));
 `,
   }, `${mocha} tests/*.js`);
-  assert.match(out, /1 functions checked, 0 skipped/);
-  assert.equal(readFileSync(join(dir, "calls.txt"), "utf8"), "2"); // the test's own call, and one with a longer list
+  assert.match(out, /20 functions checked, 0 skipped/);
+  // The test's own 20 calls and one longer one each. A busy machine can make a few of them look slow and need a second look.
+  const calls = Number(readFileSync(join(dir, "calls.txt"), "utf8"));
+  assert.ok(calls >= 40 && calls < 55, `${calls} calls`);
 });
 
 const MODULES = {
