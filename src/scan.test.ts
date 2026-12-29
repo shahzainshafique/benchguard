@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import Module from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ const jest = process.env.JEST_BIN ?? resolve("node_modules/jest/bin/jest.js");
 const mocha = `node "${resolve("node_modules/mocha/bin/mocha.js")}"`;
 
 /** `args` is what to pass to Jest, or a whole other test command. */
-function scan(name: string, files: Record<string, string>, args = "--runInBand", extra: NodeJS.ProcessEnv = {}, cwd = join(root, name)) {
+function scan(name: string, files: Record<string, string>, args = "--runInBand", extra: NodeJS.ProcessEnv = {}, cwd = join(root, name), flags: string[] = []) {
   const dir = join(root, name);
   files["package.json"] ??= JSON.stringify({ scripts: { test: args.startsWith("--") ? `node "${jest}" ${args}` : args } });
   for (const [path, text] of Object.entries(files)) {
@@ -28,7 +29,7 @@ function scan(name: string, files: Record<string, string>, args = "--runInBand",
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) if (/^(CI|NODE_OPTIONS|NODE_TEST_CONTEXT|GITHUB_.*|npm_.*)$/i.test(k)) delete env[k];
   Object.assign(env, extra);
-  const r = spawnSync(process.execPath, [join(root, "tool", "cli.js"), "scan"], { cwd, env, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [join(root, "tool", "cli.js"), "scan", ...flags], { cwd, env, encoding: "utf8" });
   return { dir, status: r.status, out: r.stdout + r.stderr };
 }
 
@@ -392,6 +393,161 @@ it("both", () => { endless(["a"]); unique(["a", "b"]); });
   assert.equal(status, 0, out);
   assert.match(out, /lib\/endless\.js:3\s+O\(n²\)/);
   assert.match(out, /ran out of time on 1: endless/);
+});
+
+/** Commit these files on top of what's there. */
+function commit(name: string, files: Record<string, string>) {
+  const dir = join(root, name);
+  const git = (...args: string[]) => {
+    const r = spawnSync("git", ["-c", "user.name=a", "-c", "user.email=a@a", "-c", "commit.gpgsign=false", ...args], { cwd: dir, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  mkdirSync(dir, { recursive: true });
+  if (!existsSync(join(dir, ".git"))) git("init", "-q", "-b", "main");
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+  git("add", "-A");
+  git("commit", "-q", "-m", "x");
+  return git;
+}
+
+const OLD = `const { has } = require("dep");
+exports.pick = (users, ids) => {
+  const byId = new Map(users.map((u) => [u.id, u]));
+  return ids.map((id) => byId.get(id));
+};
+exports.unique = (list) => list.filter((a, i) => {
+  return list.findIndex((b) => b === a) === i;
+});
+exports.shared = (xs, ys) => xs.filter((x) => {
+  return has(ys, x);
+});
+`;
+const NEW = OLD.replace(/  const byId.*\n.*\n/, "  return ids.map((id) => {\n    return users.find((u) => u.id === id);\n  });\n");
+const PICK_TEST = `const { pick } = require("../lib/list");
+it("pick", () => { pick([{ id: "a" }, { id: "b" }], ["a", "b"]); });
+`;
+const SINCE = {
+  ".gitignore": "node_modules\n",
+  "package.json": JSON.stringify({ scripts: { test: `${mocha} tests/*.js` } }),
+  "node_modules/dep/index.js": "exports.has = (list, x) => list.includes(x);\n",
+  "lib/list.js": OLD,
+  "lib/other.js": "exports.same = (list) => list.filter((a, i) => {\n  return list.findIndex((b) => b === a) === i;\n});\n",
+  "tests/list.test.js": PICK_TEST,
+  "tests/other.test.js": 'const { same } = require("../lib/other");\nit("same", () => { same(["a", "b"]); });\n',
+};
+const since = (name: string, ref = "main") => scan(name, { "package.json": SINCE["package.json"] }, "", {}, join(root, name), ["--since", ref]);
+
+test("scan --since: only what the change made slow, compared with the same call before", () => {
+  const git = commit("since", SINCE);
+  git("checkout", "-q", "-b", "change");
+  // The new tests also reach unique(), which was slow all along.
+  commit("since", { "lib/list.js": NEW + "exports.fresh = (list) => list.filter((a, i) => {\n  return list.indexOf(a) === i;\n});\n",
+    "tests/list.test.js": PICK_TEST + 'it("more", () => { const l = require("../lib/list"); l.unique(["a", "b"]); l.fresh(["a", "b"]); });\n' });
+  const { dir, status, out } = since("since");
+  assert.equal(status, 0, out);
+  assert.match(out, /✗ lib\/list\.js:4\s+O\(n²\)[^✗]*200 items\s+20,100 steps, was 200\n[^✗]*in pick\(\)/);
+  assert.match(out, /✗ lib\/list\.js:14\s+O\(n²\)[^✗]*20,100 steps, new in this change\n/);
+  assert.match(out, /makes 2 lines slow on long lists\. 4 functions checked, 2 lines were already slow before\./);
+  // Nothing in the repository was touched.
+  assert.equal(git("status", "--porcelain"), "");
+  assert.equal(git("stash", "list") + git("branch", "--format=%(refname:short)"), "change\nmain\n");
+  assert.ok(existsSync(join(dir, "node_modules/dep/index.js")));
+});
+
+test("scan --since: counts edits that aren't committed, and runs the old version only when it has to", () => {
+  const git = commit("dirty", SINCE);
+  writeFileSync(join(root, "dirty", "lib/list.js"), NEW);
+  assert.match(since("dirty").out, /✗ lib\/list\.js:4\s+O\(n²\)[^✗]*was 200\n/);
+  git("checkout", "-q", "--", ".");
+  writeFileSync(join(root, "dirty", "lib/list.js"), `${OLD}exports.one = 1;\n`);
+  const { out } = since("dirty");
+  assert.match(out, /✓ This change doesn't make anything slow/);
+  assert.match(out, /1 line was already slow before/); // other.js, which didn't change
+  assert.doesNotMatch(out, /old version/);
+});
+
+test("scan --since: doesn't run anything when no code changed", () => {
+  commit("docs", SINCE);
+  writeFileSync(join(root, "docs", "README.md"), "hi");
+  const { status, out } = since("docs");
+  assert.equal(status, 0);
+  assert.match(out, /✓ No code changed since main/);
+  assert.doesNotMatch(out, /running your tests/);
+});
+
+test("init: adds the scan to the workflow when there are tests", () => {
+  for (const [name, test, has] of [["with", "jest", true], ["without", 'echo "Error: no test specified" && exit 1', false]] as const) {
+    const dir = join(root, `init-${name}`);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test } }));
+    spawnSync(process.execPath, [join(root, "tool", "cli.js"), "init"], { cwd: dir });
+    const workflow = readFileSync(join(dir, ".github/workflows/benchguard.yml"), "utf8");
+    assert.equal(workflow.includes("scan --since ${{ github.event.pull_request.base.sha }}"), has);
+  }
+});
+
+test("scan --since: says what's wrong when it can't compare", () => {
+  commit("nobase", SINCE);
+  const { status, out } = since("nobase", "nope");
+  assert.equal(status, 1);
+  assert.match(out, /can't tell what changed since nope/);
+  assert.match(out, /fetch-depth: 0/);
+});
+
+test("scan --since: one comment on the pull request, and only when there's something to say", async () => {
+  const calls: { method?: string; body?: string }[] = [];
+  let comments: object[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push({ method: req.method, body: body && (JSON.parse(body) as { body: string }).body });
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(req.method === "GET" ? comments : {}));
+  }).listen(0);
+  await new Promise((r) => server.once("listening", r));
+  commit("comment", SINCE);
+  const dir = join(root, "comment");
+  writeFileSync(join(root, "event.json"), JSON.stringify({ pull_request: { number: 7 } }));
+  const run = async (list: string) => {
+    calls.length = 0;
+    writeFileSync(join(dir, "lib/list.js"), list);
+    const env: NodeJS.ProcessEnv = { ...process.env, GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "a/b", GITHUB_EVENT_PATH: join(root, "event.json"),
+      GITHUB_API_URL: `http://localhost:${(server.address() as net.AddressInfo).port}` };
+    for (const k of Object.keys(env)) if (/^(NODE_OPTIONS|NODE_TEST_CONTEXT|GITHUB_STEP_SUMMARY)$/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [join(root, "tool", "cli.js"), "scan", "--since", "main"], { cwd: dir, env, stdio: "ignore" });
+    await new Promise((r) => child.once("exit", r));
+    return calls.map((c) => c.method).join();
+  };
+  try {
+    assert.equal(await run(`${OLD}exports.one = 1;\n`), "GET");
+    assert.equal(await run(NEW), "GET,POST");
+    assert.match(calls[1].body!, /<!-- benchguard scan -->/);
+    assert.match(calls[1].body!, /`lib\/list\.js:4`[^]*\| 200 \| 200 \| 20,100 \|/);
+    comments = [{ id: 1, body: "<!-- benchguard -->" }, { id: 2, body: calls[1].body }];
+    assert.equal(await run(`${OLD}exports.one = 1;\n`), "GET,PATCH");
+    assert.match(calls[1].body!, /✅/);
+  } finally {
+    server.close();
+  }
+});
+
+test("scan: leaves work alone that's as big as what comes out", () => {
+  const { out } = scan("pairs", {
+    "lib/pairs.js": `exports.pairs = (list) => list.map((a) => {
+  return list.map((b) => [a, b]);
+});
+exports.matches = (list) => list.map((a) => {
+  return list.filter((b) => b === a).length;
+});
+`,
+    "tests/a.test.js": 'const { pairs, matches } = require("../lib/pairs");\nit("both", () => { pairs(["a"]); matches(["a"]); });\n',
+  }, `${mocha} tests/*.js`);
+  assert.match(out, /✗ lib\/pairs\.js:5\s+O\(n²\)/);
+  assert.match(out, /1 line to look at\. 2 functions checked/);
 });
 
 test("scan: says so when it can't follow the test runner", () => {

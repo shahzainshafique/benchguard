@@ -5,8 +5,9 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitArgs } from "./index.js";
-import { bold, dim, yellow } from "./color.js";
-import { scan } from "./scan.js";
+import { bold, yellow } from "./color.js";
+import { commentOnPr } from "./comment.js";
+import { scan, scanSince } from "./scan.js";
 
 const HELP = `benchguard: fail CI when your code gets slower
 
@@ -15,6 +16,8 @@ const HELP = `benchguard: fail CI when your code gets slower
   npx benchguard <files...>    run specific bench files
   npx benchguard scan          no benchmarks needed: run your tests with longer lists
                                and name the lines that get slow
+  npx benchguard scan --since main
+                               only the lines your change made slow
 
   The first run records a baseline. Every run after that compares against it.
   TypeScript bench files run through tsx when your project has it installed.
@@ -96,6 +99,25 @@ jobs:
           npx benchguard --baseline "$RUNNER_TEMP/benchguard.json" --threshold 0.25
 `;
 
+const SCAN_STEP = `
+      # Your own tests again, with longer lists. Comments only when this PR makes a line slow, and that doesn't fail the build.
+      - name: Look for lines this PR makes slow
+        if: \${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: npx benchguard scan --since \${{ github.event.pull_request.base.sha }}
+`;
+
+/** Does `npm test` do anything here? A new package.json has one that only prints an error. */
+function hasTests(): boolean {
+  try {
+    const { scripts } = JSON.parse(readFileSync("package.json", "utf8")) as { scripts?: { test?: string } };
+    return !!scripts?.test && !scripts.test.includes("no test specified");
+  } catch {
+    return false;
+  }
+}
+
 function create(path: string, content: string): void {
   if (existsSync(path)) {
     console.log(`  skip    ${path} (already exists)`);
@@ -109,7 +131,7 @@ function create(path: string, content: string): void {
 function init(): number {
   console.log("");
   create(join("bench", "example.bench.mjs"), EXAMPLE);
-  create(join(".github", "workflows", "benchguard.yml"), WORKFLOW);
+  create(join(".github", "workflows", "benchguard.yml"), hasTests() ? WORKFLOW + SCAN_STEP : WORKFLOW);
   console.log(`
 Try it:
   npx benchguard    the first run records how fast your code is right now
@@ -186,60 +208,10 @@ async function runAll(argv: string[]): Promise<number> {
     }
   }
   if (!flags.includes("--update")) {
-    await commentOnPr(reports.filter((p) => existsSync(p)).map((p) => readFileSync(p, "utf8")).join(""));
+    const markdown = reports.filter((p) => existsSync(p)).map((p) => readFileSync(p, "utf8")).join("");
+    await commentOnPr(MARKER, markdown, "The base branch and this PR measured on the same machine, adjusted for machine speed, by");
   }
   return failed ? 1 : 0;
-}
-
-/**
- * Post the results as a comment on the pull request, or update the one we
- * posted before, so a PR has one benchguard comment no matter how many pushes.
- * Only in GitHub Actions on a pull_request, and only with GITHUB_TOKEN set.
- */
-async function commentOnPr(markdown: string): Promise<void> {
-  const token = process.env.GITHUB_TOKEN;
-  const repo = process.env.GITHUB_REPOSITORY;
-  const eventPath = process.env.GITHUB_EVENT_PATH;
-  if (!token || !repo || !eventPath || !markdown.trim()) return;
-  let pr: number | undefined;
-  try {
-    pr = JSON.parse(readFileSync(eventPath, "utf8")).pull_request?.number;
-  } catch {
-    return;
-  }
-  if (!pr) return;
-
-  const api = process.env.GITHUB_API_URL ?? "https://api.github.com";
-  const headers = {
-    authorization: `Bearer ${token}`,
-    accept: "application/vnd.github+json",
-    "content-type": "application/json",
-    "user-agent": "benchguard",
-  };
-  const body =
-    `${MARKER}\n${markdown.trim()}\n\n` +
-    `<sub>Measured by [benchguard](https://github.com/shahzainshafique/benchguard): ` +
-    `the base branch and this PR on the same machine, adjusted for machine speed.</sub>\n`;
-  try {
-    // ponytail: only looks at the first 100 comments; a PR with more gets a second benchguard comment.
-    const list = await fetch(`${api}/repos/${repo}/issues/${pr}/comments?per_page=100`, { headers });
-    const existing = list.ok
-      ? ((await list.json()) as { id: number; body?: string }[]).find((c) => c.body?.includes(MARKER))
-      : undefined;
-    const res = existing
-      ? await fetch(`${api}/repos/${repo}/issues/comments/${existing.id}`, { method: "PATCH", headers, body: JSON.stringify({ body }) })
-      : await fetch(`${api}/repos/${repo}/issues/${pr}/comments`, { method: "POST", headers, body: JSON.stringify({ body }) });
-    if (res.ok) console.log(dim(`\n  ${existing ? "Updated" : "Posted"} the results on PR #${pr}.`));
-    else
-      console.log(
-        dim(
-          `\n  note: couldn't comment on the PR (HTTP ${res.status}). PRs from forks can't; ` +
-            `otherwise add \`permissions: pull-requests: write\` to the workflow.`,
-        ),
-      );
-  } catch (e) {
-    console.log(dim(`\n  note: couldn't comment on the PR: ${(e as Error).message}`));
-  }
 }
 
 const args = process.argv.slice(2);
@@ -248,7 +220,13 @@ if (args[0] === "--help" || args[0] === "-h") {
 } else if (args[0] === "init") {
   process.exitCode = init();
 } else if (args[0] === "scan") {
-  process.exitCode = scan();
+  const since = args.indexOf("--since");
+  if (since < 0) process.exitCode = scan();
+  else if (args[since + 1]) process.exitCode = await scanSince(args[since + 1]);
+  else {
+    console.error("benchguard: --since needs a branch or commit, like `npx benchguard scan --since main`");
+    process.exitCode = 1;
+  }
 } else {
   process.exitCode = await runAll(args);
 }
