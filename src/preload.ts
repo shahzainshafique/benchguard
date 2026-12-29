@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { promiseHooks } from "node:v8";
 import { types } from "node:util";
 import vm from "node:vm";
-import { busiest, countAt, describe, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
+import { busiest, countAt, countExactly, describe, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
 import { guard, installGuard } from "./guard.js";
 
 /**
@@ -41,6 +41,10 @@ const MIN_STEPS = 5000;
 /** Calls to keep per function: this many with lists in the same places, and this many in all. */
 const MAX_SAME_SHAPE = 3;
 const MAX_SAMPLES = 12;
+/** Calls to look at per function. Something called a million times would make the tests crawl. */
+const MAX_LOOKS = 3000;
+/** Skip calls whose data is bigger than this many values. Copying them would take longer than the tests. */
+const MAX_COPIED = 20_000;
 const CALL_TIMEOUT_MS = 1200;
 /** Time to spend replaying per test file. */
 const FILE_BUDGET_MS = Number(process.env.BENCHGUARD_FILE_BUDGET_MS ?? 10_000);
@@ -62,9 +66,22 @@ interface Recorded {
   /** Module path and name, the same in every test file. */
   key: string;
   async: boolean;
+  /** Belongs to a class, so a call can leave something behind for the next one. */
+  method?: boolean;
   /** It ran on a long list at least once without failing. */
   ran?: boolean;
-  samples: { self: unknown; args: unknown[] }[];
+  looks: number;
+  samples: Sample[];
+}
+interface Sample {
+  self: unknown;
+  /** Copies of the arguments. When there is a `shell`, the object's own fields come last. */
+  inputs: unknown[];
+  /** Builds an object like the one the method was called on, with these fields. */
+  shell?: (fields: object) => object;
+  /** The lists that can be grown: in the arguments, and in the object's fields. */
+  lists: Path[];
+  fields: Path[];
 }
 
 /** Calls already kept per function and shape. Shared by every test file in this process, so each isn't replayed 20 times. */
@@ -79,8 +96,12 @@ const isPlain = (x: unknown): x is Record<string, unknown> => {
   return proto === null || Object.getPrototypeOf(proto) === null;
 };
 
+let copied = 0;
+class TooBig extends Error {}
+
 function copy(x: unknown, realm: Realm, depth = 0): unknown {
   if (depth > 6) return x;
+  if (++copied > MAX_COPIED) throw new TooBig();
   if (Array.isArray(x)) return realm.Array.from(x.slice(0, 200), (y) => copy(y, realm, depth + 1));
   if (!isPlain(x)) return x;
   const out: Record<string, unknown> = new realm.Object() as Record<string, unknown>;
@@ -99,16 +120,57 @@ function listsIn(x: unknown, at: Path = []): Path[] {
   return found;
 }
 
+/** Objects whose data isn't in their fields, so a copy of the fields wouldn't work. */
+const isSealed = (x: object): boolean => {
+  if (Array.isArray(x) || types.isMap(x) || types.isSet(x) || types.isDate(x) || types.isPromise(x) || ArrayBuffer.isView(x)) return true;
+  for (let p = Object.getPrototypeOf(x); p; p = Object.getPrototypeOf(p)) {
+    const c = Object.hasOwn(p, "constructor") ? p.constructor : undefined;
+    if (typeof c === "function" && /#[\w$]|__classPrivateField|WeakMap/.test(Function.prototype.toString.call(c))) return true;
+  }
+  return false;
+};
+
+/** The arguments, plus the object's own fields when it can be copied. */
+function inputsOf(entry: Recorded, self: unknown, args: unknown[]): Omit<Sample, "self"> {
+  const lists = listsIn(args);
+  if (!entry.method || !self || typeof self !== "object" || isSealed(self)) return { inputs: args, lists, fields: [] };
+  const proto = Object.getPrototypeOf(self);
+  const fields: Record<string, unknown> = {};
+  const hidden: PropertyDescriptorMap = {};
+  for (const key of Reflect.ownKeys(self)) {
+    const d = Object.getOwnPropertyDescriptor(self, key)!;
+    if (typeof key === "string" && d.enumerable && "value" in d) fields[key] = d.value;
+    else (hidden as Record<PropertyKey, PropertyDescriptor>)[key] = d;
+  }
+  return {
+    inputs: [...args, fields],
+    shell: (values) => Object.create(proto, { ...hidden, ...Object.getOwnPropertyDescriptors(values) }),
+    lists,
+    // Only lists the object holds itself. Those further down are mostly settings, which don't grow.
+    fields: Object.keys(fields).filter((k) => Array.isArray(fields[k]) && (fields[k] as unknown[]).length).map((k) => [args.length, k]),
+  };
+}
+
 /** True while a recorded function is running, so only the outermost call pays for watching promises. */
 let watching = false;
+let replaying = false;
 
 function record(entry: Recorded, realm: Realm, self: unknown, args: unknown[]): unknown {
-  const lists = entry.async || entry.samples.length >= MAX_SAMPLES || args.length > 6 ? [] : listsIn(args);
-  const shape = `${entry.key} ${lists.map((p) => p.join(".")).join()}`;
+  if (replaying || entry.async || entry.samples.length >= MAX_SAMPLES || args.length > 6 || entry.looks++ >= MAX_LOOKS) return Reflect.apply(entry.fn, self, args);
+  const found = inputsOf(entry, self, args);
+  const growable = [...found.lists, ...found.fields];
+  const shape = `${entry.key} ${growable.map((p) => p.join(".")).join()}`;
   const same = kept.get(shape) ?? 0;
-  if (!lists.length || same >= MAX_SAME_SHAPE) return Reflect.apply(entry.fn, self, args);
+  if (!growable.length || same >= MAX_SAME_SHAPE) return Reflect.apply(entry.fn, self, args);
   kept.set(shape, same + 1);
-  const sample = { self, args: args.map((a) => copy(a, realm)) };
+  let sample: Sample;
+  try {
+    copied = 0;
+    sample = { ...found, self, inputs: found.inputs.map((x) => copy(x, realm)) };
+  } catch (e) {
+    if (!(e instanceof TooBig)) throw e;
+    return Reflect.apply(entry.fn, self, args);
+  }
   if (watching) {
     entry.samples.push(sample);
     return Reflect.apply(entry.fn, self, args);
@@ -134,6 +196,12 @@ const RENAME: ((s: string, i: number) => string)[] = [
   (s, i) => s.replace(/[A-Za-z0-9]+/, (m) => m + i),
 ];
 
+/** Without text in a list, every way of varying it comes out the same. */
+const hasText = (x: unknown, depth = 0): boolean =>
+  typeof x === "string" ||
+  (depth < 3 && ((Array.isArray(x) && x.some((y) => hasText(y, depth + 1))) || (isPlain(x) && Object.values(x).some((y) => hasText(y, depth + 1)))));
+const at = (inputs: unknown[], path: Path) => path.reduce((x: unknown, k) => (x as Record<string | number, unknown>)[k], inputs);
+
 function vary(x: unknown, i: number, how: number, realm: Realm, depth = 0): unknown {
   if (typeof x === "string") return RENAME[how](x, i);
   if (typeof x === "number") return i;
@@ -145,8 +213,10 @@ function vary(x: unknown, i: number, how: number, realm: Realm, depth = 0): unkn
   return out;
 }
 
-function grownArgs(args: unknown[], lists: Path[], n: number, how: number, realm: Realm): unknown[] {
-  const out = args.map((a) => copy(a, realm));
+/** A fresh `this` and arguments, with these lists grown to n items. */
+function grownCall(sample: Sample, lists: Path[], n: number, how: number, realm: Realm): { self: unknown; args: unknown[] } {
+  copied = 0;
+  const out = sample.inputs.map((x) => copy(x, realm));
   for (const path of lists) {
     let owner = out as unknown as Record<string | number, unknown>;
     for (const k of path.slice(0, -1)) owner = owner[k] as Record<string | number, unknown>;
@@ -154,19 +224,31 @@ function grownArgs(args: unknown[], lists: Path[], n: number, how: number, realm
     const list = owner[key] as unknown[];
     owner[key] = realm.Array.from({ length: n }, (_, i) => vary(list[i % list.length], i, how, realm));
   }
-  return out;
+  if (!sample.shell) return { self: sample.self, args: out };
+  return { self: sample.shell(out.pop() as object), args: out };
+}
+
+/** Reading the counters is by far the slowest part of a replay, and also resets them. True when there's something to reset. */
+let counted = true;
+function readCounts(): ReturnType<typeof takeCounts> {
+  counted = false;
+  return takeCounts();
 }
 
 /** Call it once, with everything blocked and a time limit. False if it threw or ran too long. */
-function call(fn: Fn, self: unknown, args: unknown[]): boolean {
+function call(fn: Fn, { self, args }: { self: unknown; args: unknown[] }): boolean {
+  if (counted) readCounts();
+  counted = true;
   const g = globalThis as { __benchguardCall?: () => unknown };
   g.__benchguardCall = () => Reflect.apply(fn, self, args);
+  replaying = true;
   try {
     guard(() => vm.runInThisContext("globalThis.__benchguardCall()", { timeout: CALL_TIMEOUT_MS }));
     return true;
   } catch {
     return false;
   } finally {
+    replaying = false;
     delete g.__benchguardCall;
   }
 }
@@ -175,25 +257,27 @@ function call(fn: Fn, self: unknown, args: unknown[]): boolean {
 const isSteep = (steps: number[]) =>
   steps[3] >= MIN_STEPS && Math.log2(steps[2] / steps[1]) >= 1.6 && Math.log2(steps[3] / steps[2]) >= 1.7;
 
-function replay(entry: Recorded, sample: Recorded["samples"][number], lists: Path[], how: number, realm: Realm): Finding | undefined {
+function replay(entry: Recorded, sample: Sample, lists: Path[], how: number, realm: Realm): Finding | undefined {
   const runs: { scripts: ReturnType<typeof takeCounts>; walked: number }[] = [];
-  takeCounts();
-  // Biggest first: most code is cheap even then, and needs no second look.
-  for (const n of [...SIZES].reverse()) {
-    const args = grownArgs(sample.args, lists, n, how, realm);
+  // Biggest first: most code is cheap even then, and needs no second look. The exception is an object that
+  // can't be copied: what a big call leaves behind in it would make the small ones look slow and hide the growth.
+  const shared = entry.method && !sample.shell;
+  for (const n of shared ? SIZES : [...SIZES].reverse()) {
+    const input = grownCall(sample, lists, n, how, realm);
     let walked = 0;
     let started = false;
     const stop = promiseHooks.onInit(() => { started = true; }) as unknown as () => void;
     const undo = patchWalks(realm.Array.prototype, (steps) => { walked += steps; });
-    const ok = call(entry.fn, sample.self, args);
+    const ok = call(entry.fn, input);
     undo();
     stop();
     if (started) entry.async = true;
     if (!ok || started) return;
     entry.ran = true;
-    const scripts = takeCounts().filter((s) => isProjectCode(toPath(s.url)));
+    const scripts = readCounts().filter((s) => isProjectCode(toPath(s.url)));
     if (n === SIZES[3] && walked < MIN_STEPS && (busiest(scripts)?.count ?? 0) < MIN_STEPS) return;
-    runs.unshift({ scripts, walked });
+    if (shared) runs.push({ scripts, walked });
+    else runs.unshift({ scripts, walked });
   }
   const block = busiest(runs[3].scripts);
   const steps = runs.map((r) => (block ? countAt(r.scripts, block) : 0));
@@ -209,28 +293,40 @@ function replay(entry: Recorded, sample: Recorded["samples"][number], lists: Pat
       const at = caller();
       sites.set(at, (sites.get(at) ?? 0) + n);
     });
-    call(entry.fn, sample.self, grownArgs(sample.args, lists, SIZES[3], how, realm));
+    call(entry.fn, grownCall(sample, lists, SIZES[3], how, realm));
     undo();
     [where, total] = [...sites].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
     if (!isProjectCode(where.replace(/:\d+$/, "")) || total < MIN_STEPS) return;
   }
   const { line, code } = describe(where);
   if (!line) return;
-  return { line, code, steps: total, size: SIZES[3], input: lists.map((p) => label(entry.fn, p)).join(" and "), fn: entry.id };
+  return { line, code, steps: total, size: SIZES[3], input: lists.map((p) => label(entry.fn, p, sample)).join(" and "), fn: entry.id };
 }
 
 /** "doctor.appointments", using the function's own parameter names when they're simple. */
-function label(fn: Fn, [index, ...rest]: Path): string {
+function label(fn: Fn, [index, ...rest]: Path, sample: Sample): string {
   const source = Function.prototype.toString.call(fn);
-  const params = /^(?:function\s*[\w$]*\s*)?\(([^()]*)\)|^([\w$]+)\s*=>/.exec(source);
+  const params = /^(?:function\b)?\s*[\w$]*\s*\(([^()]*)\)|^([\w$]+)\s*=>/.exec(source);
   const name = (params?.[1] ?? params?.[2] ?? "").split(",")[Number(index)]?.split("=")[0].trim();
-  const start = name && /^[\w$]+$/.test(name) ? name : `argument ${Number(index) + 1}`;
+  const isField = sample.shell && index === sample.inputs.length - 1;
+  const start = isField ? "this" : name && /^[\w$]+$/.test(name) ? name : `argument ${Number(index) + 1}`;
   return start + rest.map((k) => (typeof k === "number" ? "[]" : `.${k}`)).join("");
 }
 
 const write = (row: Row) => appendFileSync(outFile, JSON.stringify(row) + "\n");
 
 function replayAll(entries: Recorded[], realm: Realm, budget = FILE_BUDGET_MS): void {
+  // Only now, so the tests themselves run at full speed.
+  countExactly(true);
+  counted = true;
+  try {
+    replayEach(entries, realm, budget);
+  } finally {
+    countExactly(false);
+  }
+}
+
+function replayEach(entries: Recorded[], realm: Realm, budget: number): void {
   const deadline = Date.now() + budget;
   const late = new Set<Recorded>();
   const found = new Set<string>();
@@ -239,22 +335,25 @@ function replayAll(entries: Recorded[], realm: Realm, budget = FILE_BUDGET_MS): 
     for (const entry of entries) {
       const sample = entry.samples[round];
       if (!sample) continue;
-      const lists = listsIn(sample.args);
+      const { lists, fields } = sample;
       // Each list on its own, then all of them together: comparing two lists is only slow when both are long.
       const choices = lists.map((p) => [p]);
       const outer = lists.filter((p) => !lists.some((q) => q !== p && q.length < p.length && q.every((k, i) => k === p[i])));
       if (outer.length > 1) choices.push(outer);
+      choices.push(...fields.map((p) => [p]));
+      if (outer.length) choices.push(...fields.map((p) => [...outer, p]));
       for (const choice of choices)
-        for (let how = 0; how < RENAME.length; how++) {
+        for (let how = 0; how < (choice.some((p) => hasText(at(sample.inputs, p))) ? RENAME.length : 1); how++) {
           if (entry.async) continue;
           if (Date.now() >= deadline) {
             late.add(entry);
             continue;
           }
           const finding = replay(entry, sample, choice, how, realm);
-          if (!finding || found.has(finding.line)) continue;
+          if (!finding) continue;
+          if (!found.has(finding.line)) write({ finding });
           found.add(finding.line);
-          write({ finding });
+          break;
         }
     }
   for (const entry of entries)
@@ -274,19 +373,76 @@ const isWrappable = (f: unknown): f is Fn =>
   Object.keys(f.prototype ?? {}).length === 0 &&
   !/^class\b/.test(Function.prototype.toString.call(f));
 
+/** What packages and Node itself export. A project that passes on a library's class shouldn't get the library changed. */
+const foreign = new WeakSet<object>();
+function noteForeign(exports: unknown): void {
+  if (!exports || (typeof exports !== "object" && typeof exports !== "function")) return;
+  if (foreign.has(exports) || types.isProxy(exports)) return;
+  foreign.add(exports);
+  for (const d of Object.values(Object.getOwnPropertyDescriptors(exports))) if (typeof d.value === "function") foreign.add(d.value);
+}
+
+type Class = { new (): object; prototype: object; name: string };
+const methodsOf = (owner: object) =>
+  Object.entries(Object.getOwnPropertyDescriptors(owner)).filter(([key, d]) => key !== "constructor" && d.writable && typeof d.value === "function");
+
+/** The project's own classes, including the older kind: a function with methods on its prototype. */
+function isClass(f: unknown): f is Class {
+  if (typeof f !== "function" || foreign.has(f) || types.isProxy(f) || "_isMockFunction" in f || !f.prototype) return false;
+  const source = Function.prototype.toString.call(f);
+  if (source.includes("[native code]")) return false;
+  // A function that inherits from something is usually built by a library, like a Mongoose model.
+  const top = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(f)) ?? {});
+  return /^class\b/.test(source) || (methodsOf(f.prototype).length > 0 && top === null);
+}
+
+/** Is this class written in this file? Goes by name, because TypeScript and Babel change the code itself. */
+function isWrittenIn(path: string, c: Class): boolean {
+  if (!/^[\w$]+$/.test(c.name)) return false;
+  // Jest passes the path as the test wrote it, usually without an extension.
+  for (const end of ["", ".js", ".ts", ".jsx", ".tsx", ".cjs", ".mjs", "/index.js", "/index.ts"])
+    try {
+      return new RegExp(String.raw`\b(?:class|function)\s+${c.name.replaceAll("$", "\\$")}(?![\w$])`).test(readFileSync(path + end, "utf8"));
+    } catch {
+      // Not this one.
+    }
+  return false;
+}
+
 /** Make what a module exports record its calls. `name` is for a module that is a single function. */
 function wrapExports(exports: unknown, path: string, name: string, known: Known, realm: Realm): unknown {
-  const wrap = (fn: Fn, id: string): Fn => {
+  try {
+    return wrapAll(exports, path, name, known, realm);
+  } catch (e) {
+    // Whatever a module exports, looking at it must never fail the project's tests.
+    if (process.env.BENCHGUARD_DEBUG) console.error(e);
+    return exports;
+  }
+}
+
+function wrapAll(exports: unknown, path: string, name: string, known: Known, realm: Realm): unknown {
+  const wrap = (fn: Fn, id: string, method = false): Fn => {
     const seen = known.get(fn);
     if (seen) return seen.wrapped;
-    const entry: Recorded = { fn, id, key: `${path}#${id}`, async: false, samples: [] };
+    const entry: Recorded = { fn, id, key: `${path}#${id}`, async: false, method, looks: 0, samples: [] };
     const wrapped = new Proxy(fn, { apply: (_, self, args) => record(entry, realm, self, args) });
     known.set(fn, { entry, wrapped });
     known.set(wrapped, { entry, wrapped });
     return wrapped;
   };
+  // On the class itself, so `new`, `instanceof` and subclasses all keep working.
+  const wrapClass = (c: Class, id: string) => {
+    for (const owner of [c.prototype, c])
+      for (const [key, d] of methodsOf(owner))
+        if (!isClass(d.value)) (owner as Record<string, unknown>)[key] = wrap(d.value, `${c.name || id}.${key}`, true);
+  };
   if (isWrappable(exports)) return wrap(exports, exports.name || name);
+  if (isClass(exports)) wrapClass(exports, name);
   if (!exports || typeof exports !== "object") return exports;
+  const made = Object.getPrototypeOf(exports)?.constructor;
+  // module.exports = new Service(). An object made by a library could come from a class the library doesn't export.
+  if (isClass(made) && isWrittenIn(path, made)) wrapClass(made, name);
+  for (const d of Object.values(Object.getOwnPropertyDescriptors(exports))) if (isClass(d.value)) wrapClass(d.value, name);
   if (types.isModuleNamespaceObject(exports)) {
     // require() of an ES module. Its exports can't be replaced, so hand out a view of them.
     const module = exports as Record<string, unknown>;
@@ -329,7 +485,10 @@ function hookJest(proto: JestRuntime, old: boolean): void {
   proto.requireModuleOrMock = function (from, name) {
     const exports = load.call(this, from, name);
     const path = resolve(dirname(from), name);
-    if (!/^[./]/.test(name) || !isProjectCode(path)) return exports;
+    if (!/^[./]/.test(name) || !isProjectCode(path)) {
+      noteForeign(exports);
+      return exports;
+    }
     if (old && !this.__benchguard) {
       // Jest 26 and older take the test file's globals away before the runtime hears about it.
       const env = this._environment;
@@ -355,7 +514,8 @@ const testFiles = new Set<string>();
 let jest = false;
 
 function sawTest(path: string): void {
-  if (jest) return;
+  // The same file comes past more than once: when it's looked up, and again when it's loaded.
+  if (jest || testFiles.has(path)) return;
   testFiles.add(path);
   if (testFiles.size > 1) return;
   // Before any project code loads. See startCounting() for what goes wrong otherwise.
@@ -398,6 +558,7 @@ loader._load = function (request, parent, isMain) {
   const exports = load.call(this, request, parent, isMain);
   if (testFiles.size && isProjectCode(path) && !path.endsWith(".json"))
     return wrapExports(exports, path, basename(path).replace(/\.\w+$/, ""), known, globalThis);
+  if (testFiles.size && !isOurs(path)) noteForeign(exports);
   if (/jest-runtime/.test(request)) {
     const m = exports as { default?: { prototype?: JestRuntime }; prototype?: JestRuntime } | undefined;
     const proto = m?.default?.prototype ?? m?.prototype;

@@ -174,8 +174,9 @@ aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
 A finding is a question, not a verdict: if that list never gets long, ignore it.
 The scan never fails your build, and a failing test doesn't stop it. While it
 calls your functions, writing files, starting processes, timers and using the
-network or a database are blocked. Async functions and class methods are
-skipped for now.
+network or a database are blocked. For a class, it grows the lists you pass in
+and the ones the object holds, like `this.items`. Async functions are skipped
+for now.
 
 ## Benchmark your own code
 
