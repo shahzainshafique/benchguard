@@ -81,7 +81,7 @@ test("spies still reach the code under test", () => {
 
 const TAX = "exports.add = (p) => p * 2;\n";
 
-for (const args of ["--runInBand", "--maxWorkers=2"]) {
+for (const args of ["--runInBand", "--maxWorkers=2", "--runInBand --coverage"]) {
   test(`scan: names the slow lines from the project's own tests (${args})`, () => {
     const files = { "lib/slots.js": SLOTS, "lib/tax.js": TAX, "tests/slots.test.js": SLOTS_TEST, "tests/other.test.js": "test('x', () => {});" };
     const { dir, status, out } = scan(`slow${args}`, files, args);
@@ -194,6 +194,100 @@ for (const [name, command] of [["mocha", `${mocha} tests/*.js`], ["node-test", "
     assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("saved-")), ["saved-2.txt"]);
   });
 }
+
+const CLASSES = `const { Box } = require("boxes");
+const same = (a, b) => a === b;
+class Cart {
+  constructor(items = []) { this.items = items; this.settings = { colors: ["red", "blue"] }; }
+  add(item) { this.items.push(item); return this; }
+  repeats() {
+    return this.items.filter((a, i, all) => all.findIndex((b) => b.id === a.id) !== i);
+  }
+  without(ids) {
+    return this.items.filter((a) => !ids.includes(a.id));
+  }
+  static unique(list) {
+    return list.filter((a, i) => list.findIndex((b) => same(a, b)) === i);
+  }
+  pairs() {
+    return this.settings.colors.flatMap((a) => this.settings.colors.map((b) => a + b));
+  }
+  async load(list) {
+    return list.filter((a) => list.findIndex((b) => b === a) >= 0);
+  }
+}
+class Seen {
+  #all = [];
+  mark(list) {
+    for (const x of list) if (!this.#all.some((y) => y === x)) this.#all.push(x);
+    return this.#all.length;
+  }
+}
+function Old() { this.names = []; }
+Old.prototype.set = function (names) {
+  this.names = names.filter((n, i) => names.findIndex((m) => m === n) === i);
+};
+class Child extends Cart {}
+module.exports = { Cart, Child, Seen, Old, Box };
+`;
+const CLASSES_TEST = `const assert = require("assert");
+const { Cart, Child, Seen, Old, Box } = require("../lib/cart");
+const store = require("../lib/store");
+const { it } = globalThis.it ? globalThis : require("node:test");
+const cart = new Child([{ id: 1 }, { id: 2 }]);
+it("cart", async () => {
+  assert.equal(cart.repeats().length, 0);
+  assert.equal(cart.without([1]).length, 1);
+  assert.equal(cart.pairs().length, 4);
+  assert.equal(cart.add({ id: 3 }), cart);
+  assert.ok(cart instanceof Cart);
+  assert.deepEqual(Cart.unique([1, 1, 2]), [1, 2]);
+  assert.deepEqual(await cart.load([1, 2]), [1, 2]);
+});
+it("others", () => {
+  assert.equal(new Seen().mark([1, 1, 2]), 2);
+  const old = new Old();
+  old.set(["a", "a"]);
+  assert.deepEqual(old.names, ["a"]);
+  assert.deepEqual(store.known([1, 1]), [1, 1]);
+});
+it("a library's class is left alone", () => assert.equal(Box.prototype.open, Box.original));
+`;
+
+for (const [name, command] of [["jest", "--runInBand"], ["mocha", `${mocha} tests/*.js`]]) {
+  test(`scan: checks class methods (${name})`, () => {
+    const { status, out } = scan(`classes-${name}`, {
+      "lib/cart.js": CLASSES,
+      "lib/store.js": "class Store {\n  known(ids) { return ids.filter((a) => ids.findIndex((b) => b === a) >= 0); }\n}\nmodule.exports = new Store();\n",
+      "node_modules/boxes/index.js": "class Box { open(list) { return list; } }\nBox.original = Box.prototype.open;\nexports.Box = Box;\n",
+      "tests/cart.test.js": CLASSES_TEST,
+    }, command);
+    assert.equal(status, 0, out);
+    assert.doesNotMatch(out, /tests failed/);
+    // A list the object holds, and one that's only slow together with a list passed in.
+    assert.match(out, /lib\/cart\.js:7\s+O\(n²\)[^✗]*20,100 steps[^✗]*this\.items in Cart\.repeats\(\)/);
+    assert.match(out, /lib\/cart\.js:10\s+O\(n²\)[^✗]*ids and this\.items in Cart\.without\(\)/);
+    // Static, private state that can't be copied, the older kind of class, and an exported object.
+    assert.match(out, /lib\/cart\.js:13\s+O\(n²\)[^✗]*list in Cart\.unique\(\)/);
+    assert.match(out, /lib\/cart\.js:25\s+O\(n²\)[^✗]*list in Seen\.mark\(\)/);
+    assert.match(out, /lib\/cart\.js:31\s+O\(n²\)[^✗]*names in Old\.set\(\)/);
+    assert.match(out, /lib\/store\.js:2\s+O\(n²\)[^✗]*ids in Store\.known\(\)/);
+    // Not pairs(), whose list is a setting, or load(), which is async.
+    assert.match(out, /6 lines to look at/);
+  });
+}
+
+test("scan: replays each call once", () => {
+  const { dir, out } = scan("once", {
+    "lib/count.js": "let calls = 0;\nexports.sum = (list) => { calls++; return list.reduce((a, b) => a + b, 0); };\nexports.calls = () => calls;\n",
+    "tests/a.test.js": `const { sum, calls } = require("../lib/count");
+it("sum", () => { sum([1, 2]); });
+process.on("exit", () => require("fs").writeFileSync("calls.txt", String(calls())));
+`,
+  }, `${mocha} tests/*.js`);
+  assert.match(out, /1 functions checked, 0 skipped/);
+  assert.equal(readFileSync(join(dir, "calls.txt"), "utf8"), "2"); // the test's own call, and one with a longer list
+});
 
 const MODULES = {
   "lib/unique.mjs": `import { url } from "./db.mjs";

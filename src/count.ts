@@ -3,6 +3,7 @@ import { Session, type Profiler } from "node:inspector";
 import { SourceMap } from "node:module";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
 import { fitGrowth, type BenchFn, type Work } from "./index.js";
 
 /**
@@ -42,8 +43,19 @@ export function startCounting(): void {
   session = new Session();
   session.connect();
   post("Profiler.enable");
-  // Never stop it, not even to start again: V8 reuses compiled code, which has lost its counters by then.
+  // Never stop it: V8 reuses compiled code, which has lost its counters by then.
   post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+}
+
+/**
+ * V8 no longer counts calls to a small function once it has optimised it, so
+ * `(user) => user.id` drops to zero after a few thousand calls. This keeps it
+ * from optimising. Turned off again, code runs at full speed but may miscount.
+ */
+export function countExactly(on: boolean): void {
+  setFlagsFromString(`--max-optimized-bytecode-size=${on ? 0 : 61_440}`); // 61,440 is V8's own default
+  // Starting again also drops what's already optimised. Without a stop in between, the counters stay.
+  if (on) post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
 }
 
 // The CLI loads this file with --import, ahead of the bench file and everything it imports.
@@ -142,13 +154,27 @@ export const takeCounts = () =>
     (s) => /^(file:|\/|[A-Za-z]:[\\/])/.test(s.url) && s.url !== import.meta.url,
   );
 
+/**
+ * The block that ran most. When that's a small function called from a loop,
+ * like a getter, the loop is what needs fixing. So prefer code inside another
+ * function, a loop or a callback, if it ran about as often.
+ */
 export function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
+  const most = (a: Block | undefined, b: Block) => (a && a.count >= b.count ? a : b);
   let top: Block | undefined;
   for (const script of scripts)
     for (const f of script.functions)
-      for (const r of f.ranges)
-        if (!top || r.count > top.count) top = { script, offset: r.startOffset, count: r.count };
-  return top;
+      for (const r of f.ranges) top = most(top, { script, offset: r.startOffset, count: r.count });
+  if (!top) return;
+  let inner: Block | undefined;
+  for (const script of scripts)
+    for (const f of script.functions)
+      for (const [i, r] of f.ranges.entries()) {
+        if (r.count * 4 < top.count) continue;
+        const isInside = i > 0 || script.functions.some(({ ranges: [g] }) => g.startOffset < r.startOffset && r.endOffset <= g.endOffset);
+        if (isInside) inner = most(inner, { script, offset: r.startOffset, count: r.count });
+      }
+  return inner ?? top;
 }
 
 /** V8 folds a block into its parent when both ran equally often, so look up the innermost range around it. */
@@ -203,6 +229,7 @@ export function describe(where: string): { line?: string; code?: string } {
  * line. Call startCounting() first, in a process that won't time anything.
  */
 export async function countWork(setup: (n: number) => BenchFn, sizes: number[]): Promise<Work> {
+  countExactly(true);
   const runs: { scripts: Profiler.ScriptCoverage[]; walked: number }[] = [];
   for (const n of sizes) {
     const fn = setup(n);

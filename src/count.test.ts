@@ -69,6 +69,23 @@ test("countWork: rebuilding an array with concat() is O(n²)", async () => {
   assert.equal(bigO(w.exponent), "O(n²)");
 });
 
+const idOf = (r: Row) => r.id;
+const same = (a: number, b: number) => a === b;
+test("countWork: small functions still count after V8 has optimised them", async () => {
+  const big = rows(100_000);
+  for (let i = 0; i < 20; i++) big.map(idOf);
+  const w = await countWork((n) => { const r = big.slice(0, n); return () => r.map(idOf); }, [10_000, 20_000, 40_000, 80_000]);
+  assert.deepEqual(w.steps, [10_000, 20_000, 40_000, 80_000]);
+});
+
+test("countWork: names the loop, not the small function it calls", async () => {
+  const w = await countWork((n) => { const a = seq(n); return () => a.filter((x) => {
+    return a.some((y) => same(x, y)); // SOME LINE
+  }); }, sizes);
+  assert.deepEqual(w.steps, [1275, 5050, 20100, 80200]);
+  assert.equal(w.line, `src/count.test.ts:${lineOf("SOME LINE")}`);
+});
+
 test("countWork: a total past 2^31 doesn't disturb the count, unlike the timer", async () => {
   const w = await countWork((n) => { const a = seq(n * 200); return () => sum(a); }, sizes);
   assert.deepEqual(w.steps, sizes.map((n) => n * 200));
