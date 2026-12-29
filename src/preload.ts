@@ -1,11 +1,12 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, openSync, readFileSync } from "node:fs";
 import Module from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promiseHooks } from "node:v8";
 import { types } from "node:util";
 import vm from "node:vm";
 import { busiest, countAt, countExactly, describe, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
-import { guard, installGuard } from "./guard.js";
+import { guard, installGuard, onPromise } from "./guard.js";
 
 /**
  * Loaded into the project's own test run by `benchguard scan`. It records the
@@ -35,11 +36,17 @@ export type Row =
   | { watching: true }
   | { unsupported: string };
 
-const SIZES = [25, 50, 100, 200];
+const SIZES = [50, 100, 200];
 /** A line has to take this many steps at the largest size to be worth showing. */
 const MIN_STEPS = 5000;
-/** Calls to keep per function: this many with lists in the same places, and this many in all. */
+/** How many calls to count in one go. */
+const BATCH = 32;
+/** A call that takes longer than this isn't worth finishing before it's known whether it grows. */
+const QUICK_MS = 25;
+/** Calls to keep with lists in the same places: per process, and in all of them together. */
 const MAX_SAME_SHAPE = 3;
+const MAX_SAME_SHAPE_TOGETHER = 12;
+/** Calls to keep per function. */
 const MAX_SAMPLES = 12;
 /** Calls to look at per function. Something called a million times would make the tests crawl. */
 const MAX_LOOKS = 3000;
@@ -48,11 +55,14 @@ const MAX_COPIED = 20_000;
 const CALL_TIMEOUT_MS = 1200;
 /** Time to spend replaying per test file. */
 const FILE_BUDGET_MS = Number(process.env.BENCHGUARD_FILE_BUDGET_MS ?? 10_000);
+/** Time to spend on a closer look at one function, so a slow one can't use up everyone's. */
+const FUNCTION_BUDGET_MS = 1500;
 /** Most runners load every test file into one process and replay once at the end. */
 const MAX_BUDGET_MS = 60_000;
 
 const root = process.cwd();
-const outFile = join(process.env.BENCHGUARD_SCAN_OUT ?? root, `${process.pid}.jsonl`);
+const outDir = process.env.BENCHGUARD_SCAN_OUT ?? root;
+const outFile = join(outDir, `${process.pid}.jsonl`);
 const TEST_PATH = /(^|[\\/])((tests?|__tests__|__mocks__|specs?|e2e)[\\/]|tests?\.[cm]?[jt]sx?$)|[.\-_](test|spec)\.[cm]?[jt]sx?$/i;
 const isOurs = (path: string) => path.startsWith(root) && !path.includes("node_modules");
 const isTest = (path: string) => isOurs(path) && TEST_PATH.test(relative(root, path));
@@ -70,8 +80,16 @@ interface Recorded {
   method?: boolean;
   /** It ran on a long list at least once without failing. */
   ran?: boolean;
+  /** The lists it ran out of time on. */
+  slow: Path[][];
+  /** Time spent looking at it closely, in ms. */
+  spent: number;
+  /** There was no time left for it. */
+  late?: boolean;
   looks: number;
   samples: Sample[];
+  /** Stop recording. It has seen enough, and watching a function that runs a million times makes the tests crawl. */
+  unwatch(): void;
 }
 interface Sample {
   self: unknown;
@@ -84,8 +102,30 @@ interface Sample {
   fields: Path[];
 }
 
-/** Calls already kept per function and shape. Shared by every test file in this process, so each isn't replayed 20 times. */
+/** Calls kept so far per function and shape. */
 const kept = new Map<string, number>();
+
+/**
+ * Keep this call? Some runners give every test file its own process, and most files call the same functions.
+ * So the processes share a folder, and each kept call puts a file there that only one of them can create.
+ */
+function claim(shape: string): boolean {
+  const mine = kept.get(shape) ?? 0;
+  if (mine >= MAX_SAME_SHAPE) return false;
+  const name = createHash("sha1").update(shape).digest("hex");
+  for (let i = 0; i < MAX_SAME_SHAPE_TOGETHER; i++)
+    try {
+      closeSync(openSync(join(outDir, `${name}-${i}`), "wx"));
+      kept.set(shape, mine + 1);
+      return true;
+    } catch {
+      // Taken.
+    }
+  kept.set(shape, MAX_SAME_SHAPE);
+  return false;
+}
+/** Functions and lists already reported by this process. */
+const reported = new Set<string>();
 
 // --- recording ---
 
@@ -156,13 +196,14 @@ let watching = false;
 let replaying = false;
 
 function record(entry: Recorded, realm: Realm, self: unknown, args: unknown[]): unknown {
-  if (replaying || entry.async || entry.samples.length >= MAX_SAMPLES || args.length > 6 || entry.looks++ >= MAX_LOOKS) return Reflect.apply(entry.fn, self, args);
+  if (replaying || entry.async || entry.samples.length >= MAX_SAMPLES || args.length > 6 || entry.looks++ >= MAX_LOOKS) {
+    if (!replaying && args.length <= 6) entry.unwatch();
+    return Reflect.apply(entry.fn, self, args);
+  }
   const found = inputsOf(entry, self, args);
   const growable = [...found.lists, ...found.fields];
   const shape = `${entry.key} ${growable.map((p) => p.join(".")).join()}`;
-  const same = kept.get(shape) ?? 0;
-  if (!growable.length || same >= MAX_SAME_SHAPE) return Reflect.apply(entry.fn, self, args);
-  kept.set(shape, same + 1);
+  if (!growable.length || !claim(shape)) return Reflect.apply(entry.fn, self, args);
   let sample: Sample;
   try {
     copied = 0;
@@ -228,80 +269,159 @@ function grownCall(sample: Sample, lists: Path[], n: number, how: number, realm:
   return { self: sample.shell(out.pop() as object), args: out };
 }
 
-/** Reading the counters is by far the slowest part of a replay, and also resets them. True when there's something to reset. */
-let counted = true;
-function readCounts(): ReturnType<typeof takeCounts> {
-  counted = false;
-  return takeCounts();
+/** One way to grow one recorded call. */
+interface Job {
+  entry: Recorded;
+  sample: Sample;
+  /** Which lists to grow, and which way to vary the text in them. */
+  lists: Path[];
+  how: number;
+  /** The same for every `how`. */
+  id: string;
+}
+/** What a call did. Missing when it threw, ran too long, or started something async. */
+interface Ran {
+  ms: number;
+  walked: number;
 }
 
-/** Call it once, with everything blocked and a time limit. False if it threw or ran too long. */
-function call(fn: Fn, { self, args }: { self: unknown; args: unknown[] }): boolean {
-  if (counted) readCounts();
-  counted = true;
-  const g = globalThis as { __benchguardCall?: () => unknown };
-  g.__benchguardCall = () => Reflect.apply(fn, self, args);
+/** A function that ran out of time on some lists will do it again on those, however the text in them varies. */
+const isTooSlow = ({ entry, lists }: Job) => entry.slow.some((slow) => slow.every((p) => lists.some((q) => q.join() === p.join())));
+
+type Scripts = ReturnType<typeof takeCounts>;
+/** Reading the counters is by far the slowest part, and also resets them. True when there's something to reset. */
+let counted = true;
+function readCounts(): Scripts {
+  counted = false;
+  return takeCounts().filter((s) => isProjectCode(toPath(s.url)));
+}
+
+/** Run these one after another on lists of n items, with everything blocked and a time limit. */
+function run(
+  jobs: Job[],
+  n: number,
+  realm: Realm,
+  { limit = CALL_TIMEOUT_MS, onLong = (job: Job) => void job.entry.slow.push(job.lists), onWalk }: {
+    limit?: number;
+    onLong?: (job: Job) => void;
+    onWalk?: (steps: number, caller: () => string) => void;
+  } = {},
+): Map<Job, Ran> {
+  const ran = new Map<Job, Ran>();
+  let i = 0;
+  let walked = 0;
+  let started = false;
+  let since = 0;
+  const g = globalThis as { __benchguardRun?: () => void };
+  g.__benchguardRun = () => {
+    for (; i < jobs.length; i++) {
+      const job = jobs[i];
+      if (job.entry.async || isTooSlow(job)) continue;
+      const { self, args } = grownCall(job.sample, job.lists, n, job.how, realm);
+      walked = 0;
+      started = false;
+      let ok = true;
+      since = performance.now();
+      try {
+        Reflect.apply(job.entry.fn, self, args);
+      } catch {
+        ok = false;
+      }
+      const ms = performance.now() - since;
+      if (started) job.entry.async = true;
+      else if (ok) {
+        job.entry.ran = true;
+        ran.set(job, { ms, walked });
+      }
+    }
+  };
+  const stop = onPromise(() => { started = true; });
+  const undo = patchWalks(realm.Array.prototype, onWalk ?? ((steps) => { walked += steps; }));
   replaying = true;
+  counted = true;
   try {
-    guard(() => vm.runInThisContext("globalThis.__benchguardCall()", { timeout: CALL_TIMEOUT_MS }));
-    return true;
-  } catch {
-    return false;
+    while (i < jobs.length) {
+      const first = i;
+      try {
+        guard(() => vm.runInThisContext("globalThis.__benchguardRun()", { timeout: limit }));
+      } catch {
+        // Out of time. Unless the ones before it used most of that up: then it goes again, with all the time to itself.
+        if (i < jobs.length && (i === first || performance.now() - since >= limit)) onLong(jobs[i++]);
+      }
+    }
   } finally {
     replaying = false;
-    delete g.__benchguardCall;
-  }
-}
-
-/** Quadratic or worse over the last two doublings. Smaller sizes are mostly fixed costs. */
-const isSteep = (steps: number[]) =>
-  steps[3] >= MIN_STEPS && Math.log2(steps[2] / steps[1]) >= 1.6 && Math.log2(steps[3] / steps[2]) >= 1.7;
-
-function replay(entry: Recorded, sample: Sample, lists: Path[], how: number, realm: Realm): Finding | undefined {
-  const runs: { scripts: ReturnType<typeof takeCounts>; walked: number }[] = [];
-  // Biggest first: most code is cheap even then, and needs no second look. The exception is an object that
-  // can't be copied: what a big call leaves behind in it would make the small ones look slow and hide the growth.
-  const shared = entry.method && !sample.shell;
-  for (const n of shared ? SIZES : [...SIZES].reverse()) {
-    const input = grownCall(sample, lists, n, how, realm);
-    let walked = 0;
-    let started = false;
-    const stop = promiseHooks.onInit(() => { started = true; }) as unknown as () => void;
-    const undo = patchWalks(realm.Array.prototype, (steps) => { walked += steps; });
-    const ok = call(entry.fn, input);
     undo();
     stop();
-    if (started) entry.async = true;
-    if (!ok || started) return;
-    entry.ran = true;
-    const scripts = readCounts().filter((s) => isProjectCode(toPath(s.url)));
-    if (n === SIZES[3] && walked < MIN_STEPS && (busiest(scripts)?.count ?? 0) < MIN_STEPS) return;
-    if (shared) runs.push({ scripts, walked });
-    else runs.unshift({ scripts, walked });
+    delete g.__benchguardRun;
   }
-  const block = busiest(runs[3].scripts);
+  return ran;
+}
+
+const isCheap = (scripts: Scripts) => (busiest(scripts)?.count ?? 0) < MIN_STEPS;
+interface Count {
+  scripts: Scripts;
+  walked: number;
+}
+
+/** Quadratic or worse over a doubling. At small sizes the fixed costs still show. */
+const grows = (small: number, big: number) => Math.log2(big / small) >= 1.7;
+const growsEarly = (small: number, big: number) => Math.log2(big / small) >= 1.6;
+
+/** Count one call's steps at each size, and find the line behind them if they grow too fast. */
+function look(job: Job, realm: Realm, long: boolean): Finding | undefined {
+  const { entry, sample, lists } = job;
+  const [small, middle, big] = SIZES;
+  const counts = new Map<number, Count>();
+  /** False when there's no answer, or already a clear one. */
+  const count = (n: number): boolean => {
+    if (counted) readCounts();
+    const ran = run([job], n, realm).get(job);
+    if (!ran) return false;
+    counts.set(n, { scripts: readCounts(), walked: ran.walked });
+    const [s, m, b] = SIZES.map((size) => counts.get(size));
+    if (b && b.walked < MIN_STEPS && isCheap(b.scripts)) return false;
+    if (m && b) {
+      const block = busiest(b.scripts);
+      if (!(block && grows(countAt(m.scripts, block), block.count)) && !grows(m.walked, b.walked)) return false;
+    }
+    if (s && m && !b) {
+      const isGrowing = (script: Scripts[number], r: { startOffset: number; count: number }) =>
+        r.count >= MIN_STEPS / 16 && growsEarly(countAt(s.scripts, { script, offset: r.startOffset, count: r.count }), r.count);
+      if (!growsEarly(s.walked, m.walked) && !m.scripts.some((x) => x.functions.some((f) => f.ranges.some((r) => isGrowing(x, r))))) return false;
+    }
+    return true;
+  };
+  // Biggest first: most code turns out cheap even then. But smallest first when a big call takes long, or when it
+  // leaves something behind in an object that can't be copied, which would hide the growth.
+  if (!(long || isShared(job) ? SIZES : [...SIZES].reverse()).every(count)) return;
+
+  const runs = [small, middle, big].map((n) => counts.get(n)!);
+  const isSteep = (steps: number[]) => steps[2] >= MIN_STEPS && growsEarly(steps[0], steps[1]) && grows(steps[1], steps[2]);
+  const block = busiest(runs[2].scripts);
   const steps = runs.map((r) => (block ? countAt(r.scripts, block) : 0));
-  const walked = runs.map((r) => r.walked);
   let where = "";
   let total = 0;
   if (block && isSteep(steps)) {
     where = lineOfBlock(block);
-    total = steps[3];
-  } else if (isSteep(walked)) {
+    total = steps[2];
+  } else if (isSteep(runs.map((r) => r.walked))) {
     const sites = new Map<string, number>();
-    const undo = patchWalks(realm.Array.prototype, (n, caller) => {
-      const at = caller();
-      sites.set(at, (sites.get(at) ?? 0) + n);
-    });
-    call(entry.fn, grownCall(sample, lists, SIZES[3], how, realm));
-    undo();
+    const onWalk = (n: number, caller: () => string) => {
+      const from = caller();
+      sites.set(from, (sites.get(from) ?? 0) + n);
+    };
+    run([job], big, realm, { onWalk });
     [where, total] = [...sites].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
     if (!isProjectCode(where.replace(/:\d+$/, "")) || total < MIN_STEPS) return;
   }
   const { line, code } = describe(where);
   if (!line) return;
-  return { line, code, steps: total, size: SIZES[3], input: lists.map((p) => label(entry.fn, p, sample)).join(" and "), fn: entry.id };
+  return { line, code, steps: total, size: big, input: lists.map((p) => label(entry.fn, p, sample)).join(" and "), fn: entry.id };
 }
+
+/** A real object that can't be copied, so every call changes it. */
+const isShared = ({ entry, sample }: Job) => !!entry.method && !sample.shell;
 
 /** "doctor.appointments", using the function's own parameter names when they're simple. */
 function label(fn: Fn, [index, ...rest]: Path, sample: Sample): string {
@@ -315,51 +435,113 @@ function label(fn: Fn, [index, ...rest]: Path, sample: Sample): string {
 
 const write = (row: Row) => appendFileSync(outFile, JSON.stringify(row) + "\n");
 
+/**
+ * The least time MIN_STEPS steps can take here, in ms. A call that took less can't have done that many, so
+ * there's no need to count. A busy machine only makes calls look slower, which costs a count but hides nothing.
+ */
+function leastTime(): number {
+  const loop = vm.runInThisContext("(n) => { let i = 0; while (i < n) i++; }", { filename: "benchguard-loop" }) as (n: number) => void;
+  let least = Infinity;
+  for (let i = 0; i < 40; i++) {
+    const t = performance.now();
+    loop(MIN_STEPS);
+    least = Math.min(least, performance.now() - t);
+  }
+  return least * 0.7;
+}
+
 function replayAll(entries: Recorded[], realm: Realm, budget = FILE_BUDGET_MS): void {
+  if (!entries.some((entry) => entry.samples.length)) return;
   // Only now, so the tests themselves run at full speed.
   countExactly(true);
-  counted = true;
   try {
-    replayEach(entries, realm, budget);
+    replayEach(entries, realm, Date.now() + budget);
   } finally {
     countExactly(false);
   }
-}
-
-function replayEach(entries: Recorded[], realm: Realm, budget: number): void {
-  const deadline = Date.now() + budget;
-  const late = new Set<Recorded>();
-  const found = new Set<string>();
-  // One call per function, then a second one each, so a slow function can't use up everyone's time.
-  for (let round = 0; round < MAX_SAMPLES; round++)
-    for (const entry of entries) {
-      const sample = entry.samples[round];
-      if (!sample) continue;
-      const { lists, fields } = sample;
-      // Each list on its own, then all of them together: comparing two lists is only slow when both are long.
-      const choices = lists.map((p) => [p]);
-      const outer = lists.filter((p) => !lists.some((q) => q !== p && q.length < p.length && q.every((k, i) => k === p[i])));
-      if (outer.length > 1) choices.push(outer);
-      choices.push(...fields.map((p) => [p]));
-      if (outer.length) choices.push(...fields.map((p) => [...outer, p]));
-      for (const choice of choices)
-        for (let how = 0; how < (choice.some((p) => hasText(at(sample.inputs, p))) ? RENAME.length : 1); how++) {
-          if (entry.async) continue;
-          if (Date.now() >= deadline) {
-            late.add(entry);
-            continue;
-          }
-          const finding = replay(entry, sample, choice, how, realm);
-          if (!finding) continue;
-          if (!found.has(finding.line)) write({ finding });
-          found.add(finding.line);
-          break;
-        }
-    }
   for (const entry of entries)
-    if (late.has(entry) && !entry.async) write({ unfinished: entry.id });
+    if ((entry.late || entry.slow.length) && !entry.async) write({ unfinished: entry.id });
     else if (entry.async || (entry.samples.length && !entry.ran)) write({ skipped: entry.id });
     else if (entry.samples.length) write({ checked: entry.id });
+}
+
+function jobsOf(entry: Recorded): Job[] {
+  return entry.samples.flatMap((sample) => {
+    // Each list on its own, then all of them together: comparing two lists is only slow when both are long.
+    const choices = sample.lists.map((p) => [p]);
+    const outer = sample.lists.filter((p) => !sample.lists.some((q) => q !== p && q.length < p.length && q.every((k, i) => k === p[i])));
+    if (outer.length > 1) choices.push(outer);
+    choices.push(...sample.fields.map((p) => [p]));
+    if (outer.length) choices.push(...sample.fields.map((p) => [...outer, p]));
+    return choices.flatMap((lists) => {
+      const id = `${entry.key} ${lists.map((p) => p.join(".")).join()}`;
+      const ways = lists.some((p) => hasText(at(sample.inputs, p))) ? RENAME.length : 1;
+      return Array.from({ length: ways }, (_, how) => ({ entry, sample, lists, how, id }));
+    });
+  });
+}
+
+/**
+ * Reading the counters after every call is what used to make this slow, and nearly every call is cheap even on
+ * a long list. So the clock rules out most of them, and the rest are counted a batch at a time. The clock and the
+ * batches only decide what gets a closer look. What's reported always comes from counting that one call.
+ */
+function replayEach(entries: Recorded[], realm: Realm, deadline: number): void {
+  const [, , big] = SIZES;
+  const found = new Set<string>();
+  /** The jobs still worth running. Notes the ones there's no time for. */
+  const left = (jobs: Job[]) => {
+    const isOver = Date.now() >= deadline;
+    return jobs.filter(({ entry, id }) => {
+      if (entry.async || reported.has(id)) return false;
+      if (!isOver && entry.spent < FUNCTION_BUDGET_MS) return true;
+      entry.late = true;
+      return false;
+    });
+  };
+  const inspect = (jobs: Job[], long = false) => {
+    for (const job of jobs) {
+      if (!left([job]).length) continue;
+      const start = performance.now();
+      const finding = look(job, realm, long);
+      job.entry.spent += performance.now() - start;
+      if (!finding) continue;
+      reported.add(job.id);
+      if (!found.has(finding.line)) write({ finding });
+      found.add(finding.line);
+    }
+  };
+  const countBatch = (batch: Job[]): void => {
+    const jobs = left(batch);
+    if (!jobs.length) return;
+    if (counted) readCounts();
+    const ran = [...run(jobs, big, realm)];
+    const nothing = isCheap(readCounts());
+    inspect(ran.filter(([, r]) => r.walked >= MIN_STEPS).map(([job]) => job));
+    if (nothing) return;
+    // One of them ran something often, most likely one that took long. Look at those, and count the others again.
+    const rest = ran.filter(([, r]) => r.walked < MIN_STEPS).sort((a, b) => b[1].ms - a[1].ms).map(([job]) => job);
+    const likely = Math.ceil(rest.length / 4);
+    inspect(rest.slice(0, likely));
+    countBatch(rest.slice(likely));
+  };
+
+  // One from each function in turn, so a slow function can't use up everyone's time.
+  const queues = entries.map(jobsOf);
+  const jobs: Job[] = [];
+  for (let i = 0; queues.some((q) => i < q.length); i++) for (const q of queues) if (i < q.length) jobs.push(q[i]);
+
+  const least = leastTime();
+  const slow: Job[] = [];
+  const long: Job[] = [];
+  const quick = { limit: QUICK_MS, onLong: (job: Job) => void long.push(job) };
+  const own = jobs.filter((job) => !isShared(job));
+  for (let i = 0; i < own.length; i += BATCH)
+    for (const [job, { ms, walked }] of run(left(own.slice(i, i + BATCH)), big, realm, quick))
+      if (ms >= least || walked >= MIN_STEPS) slow.push(job);
+  for (let i = 0; i < slow.length; i += BATCH) countBatch(slow.slice(i, i + BATCH));
+  inspect(jobs.filter(isShared));
+  inspect(long, true);
 }
 
 // --- wrapping the project's functions ---
@@ -424,8 +606,11 @@ function wrapAll(exports: unknown, path: string, name: string, known: Known, rea
   const wrap = (fn: Fn, id: string, method = false): Fn => {
     const seen = known.get(fn);
     if (seen) return seen.wrapped;
-    const entry: Recorded = { fn, id, key: `${path}#${id}`, async: false, method, looks: 0, samples: [] };
-    const wrapped = new Proxy(fn, { apply: (_, self, args) => record(entry, realm, self, args) });
+    const watch: ProxyHandler<Fn> = { apply: (_, self, args) => record(entry, realm, self, args) };
+    // Without this the proxy passes calls straight on. It has to stay in place: a test may compare functions.
+    const unwatch = () => void delete watch.apply;
+    const entry: Recorded = { fn, id, key: `${path}#${id}`, async: false, method, slow: [], spent: 0, looks: 0, samples: [], unwatch };
+    const wrapped = new Proxy(fn, watch);
     known.set(fn, { entry, wrapped });
     known.set(wrapped, { entry, wrapped });
     return wrapped;
