@@ -12,12 +12,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        node: [22]
+        include:
+          - { os: ubuntu-latest, node: 18 } # the oldest one package.json promises
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm test
       # Jest 26 and older work differently inside, and plenty of projects still use them.

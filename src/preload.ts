@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { promiseHooks } from "node:v8";
 import { types } from "node:util";
 import vm from "node:vm";
-import { busiest, countAt, countExactly, describe, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
+import { busiest, countAt, countExactly, describe, lineOfCall, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
 import { guard, installGuard, onPromise } from "./guard.js";
 import { TEST_PATH } from "./paths.js";
 
@@ -449,7 +449,8 @@ function look(job: Job, realm: Realm, long: boolean): { ran: boolean; steps: num
       sites.set(from, (sites.get(from) ?? 0) + n);
     };
     run([job], big, realm, { onWalk });
-    [where, total] = [...sites].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
+    const [key, steps] = [...sites].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
+    [where, total] = [lineOfCall(key, runs[2].scripts), steps];
     if (!isProjectCode(where.replace(/:\d+$/, "")) || total < MIN_STEPS) return result;
   }
   const { line, code } = describe(where);

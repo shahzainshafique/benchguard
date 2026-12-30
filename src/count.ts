@@ -80,7 +80,7 @@ const indexOf = Array.prototype.indexOf;
 
 /**
  * Wrap the built-ins on an Array.prototype and report the items each call walks.
- * Returns the undo. `caller()` finds the line that asked, which is slow.
+ * Returns the undo. `caller()` finds the place that asked, for lineOfCall(). It's slow.
  */
 export function patchWalks(prototype: unknown[], onWalk: (steps: number, caller: () => string) => void): () => void {
   let busy = false; // finding the caller uses these same array methods
@@ -127,16 +127,30 @@ async function walk(fn: BenchFn, sites?: Map<string, number>): Promise<number> {
   return total;
 }
 
-/** "file:line" of the code that called `wrapper`, skipping frames inside Node itself. */
+/** A place in the code as it runs, and as "file:line" the way this process shows it in errors. */
+const places = new Map<string, { path: string; line: number; column: number; shown: string }>();
+
+/** The key in `places` of the code that called `wrapper`, skipping frames inside Node itself. */
 function callerOf(wrapper: Function): string {
-  const trace: { stack?: string } = {};
+  const trace: { stack?: unknown } = {};
+  const { prepareStackTrace } = Error;
+  Error.prepareStackTrace = (_, sites) => sites;
   Error.captureStackTrace(trace, wrapper);
-  for (const frame of (trace.stack ?? "").split("\n")) {
-    const m = /((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/.exec(frame);
-    if (!m) continue;
-    return `${toPath(m[1])}:${m[2]}`;
+  const sites = trace.stack as NodeJS.CallSite[];
+  Error.prepareStackTrace = prepareStackTrace;
+  const site = sites.find((x) => /^(file:|\/|[A-Za-z]:[\\/])/.test(x.getFileName() ?? ""));
+  if (!site) return "";
+  const path = toPath(site.getFileName()!);
+  const [line, column] = [site.getLineNumber() ?? 1, site.getColumnNumber() ?? 1];
+  const key = `${path}:${line}:${column}`;
+  if (!places.has(key)) {
+    const shown: { stack?: string } = {};
+    Error.captureStackTrace(shown, wrapper);
+    const frames = String(shown.stack).split("\n").map((f) => /((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/.exec(f));
+    const frame = frames.find(Boolean);
+    places.set(key, { path, line, column, shown: frame ? `${toPath(frame[1])}:${frame[2]}` : `${path}:${line}` });
   }
-  return "";
+  return key;
 }
 
 export function toPath(url: string): string {
@@ -190,26 +204,42 @@ export function countAt(scripts: Profiler.ScriptCoverage[], block: Block): numbe
   return count;
 }
 
-/** "file:line" in the original source, through an inline source map if there is one (tsx adds them). */
-export function lineOfBlock(block: Block): string {
+/** The line in the original source, if the script carries a source map (tsx, Jest and ts-node add them). */
+function originalLine(source: string, line: number, column: number): number | undefined {
+  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)/.exec(source);
+  if (!map) return;
+  const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(line - 1, column - 1);
+  return "originalLine" in entry ? entry.originalLine + 1 : undefined;
+}
+
+function sourceOf(script: Profiler.ScriptCoverage): string {
   // Stays on once enabled: turning it off wipes the step counters, with no error.
   if (!debugging) {
     post("Debugger.enable");
     post("Debugger.setSkipAllPauses", { skip: true });
     debugging = true;
   }
-  const { scriptSource } = post<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId: block.script.scriptId });
-  const before = scriptSource.slice(0, block.offset).split("\n");
-  let line = before.length;
-  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)/.exec(scriptSource);
-  if (map) {
-    const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(
-      line - 1,
-      before[before.length - 1].length,
-    );
-    if ("originalLine" in entry) line = entry.originalLine + 1;
-  }
+  return post<{ scriptSource: string }>("Debugger.getScriptSource", { scriptId: script.scriptId }).scriptSource;
+}
+
+/** "file:line" of a block in the original source. */
+export function lineOfBlock(block: Block): string {
+  const source = sourceOf(block.script);
+  const before = source.slice(0, block.offset).split("\n");
+  const line = originalLine(source, before.length, before[before.length - 1].length + 1) ?? before.length;
   return `${toPath(block.script.url)}:${line}`;
+}
+
+/**
+ * "file:line" of a call found by patchWalks(). Errors usually show the original
+ * line already, but not in Jest on Node 18, so go by the script's own map first.
+ */
+export function lineOfCall(key: string, scripts: Profiler.ScriptCoverage[]): string {
+  const place = places.get(key);
+  if (!place) return "";
+  const script = scripts.find((s) => toPath(s.url) === place.path);
+  const line = script && originalLine(sourceOf(script), place.line, place.column);
+  return line ? `${place.path}:${line}` : place.shown;
 }
 
 /** Turn an absolute "file:line" into a short one plus the code on that line. */
@@ -248,7 +278,7 @@ export async function countWork(setup: (n: number) => BenchFn, sizes: number[]):
     const sites = new Map<string, number>();
     await walk(setup(sizes[sizes.length - 1]), sites);
     let top = 0;
-    for (const [at, n] of sites) if (n > top) [top, where] = [n, at];
+    for (const [at, n] of sites) if (n > top) [top, where] = [n, lineOfCall(at, last.scripts)];
   } else if (block) {
     where = lineOfBlock(block);
   }
