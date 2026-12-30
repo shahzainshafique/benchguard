@@ -150,15 +150,27 @@ const isPlain = (x: unknown): x is Record<string, unknown> => {
 };
 
 let copied = 0;
-class TooBig extends Error {}
+/** Too big to copy, or reading it would run the project's code, which a test may notice. */
+class CantCopy extends Error {}
+
+/** An object's own values, without calling getters or going through a Proxy. */
+function valuesOf(x: object, keys: string[]): unknown[] {
+  if (types.isProxy(x)) throw new CantCopy();
+  return keys.map((k) => {
+    const d = Object.getOwnPropertyDescriptor(x, k)!;
+    if (d.get || d.set) throw new CantCopy();
+    return d.value;
+  });
+}
 
 function copy(x: unknown, realm: Realm, depth = 0): unknown {
   if (depth > 6) return x;
-  if (++copied > MAX_COPIED) throw new TooBig();
+  if (++copied > MAX_COPIED || types.isProxy(x)) throw new CantCopy();
   if (Array.isArray(x)) return realm.Array.from(x.slice(0, 200), (y) => copy(y, realm, depth + 1));
   if (!isPlain(x)) return x;
   const out: Record<string, unknown> = new realm.Object() as Record<string, unknown>;
-  for (const [k, v] of Object.entries(x).slice(0, 200)) out[k] = copy(v, realm, depth + 1);
+  const keys = Object.keys(x).slice(0, 200);
+  valuesOf(x, keys).forEach((v, i) => { out[keys[i]] = copy(v, realm, depth + 1); });
   return out;
 }
 
@@ -166,10 +178,14 @@ type Path = (string | number)[];
 
 /** Where the non-empty lists are, up to three levels deep: ["0", "appointments"] is args[0].appointments. */
 function listsIn(x: unknown, at: Path = []): Path[] {
+  if (types.isProxy(x) && typeof x === "object") throw new CantCopy();
   const found: Path[] = at.length && Array.isArray(x) && x.length ? [at] : [];
   if (at.length > 3) return found;
-  const keys = Array.isArray(x) ? (at.length ? [0] : [...x.keys()]) : isPlain(x) ? Object.keys(x).slice(0, 30) : [];
-  for (const k of keys) found.push(...listsIn((x as Record<string | number, unknown>)[k], [...at, k]));
+  if (Array.isArray(x)) for (const k of at.length ? [0] : x.keys()) found.push(...listsIn(x[k], [...at, k]));
+  else if (isPlain(x)) {
+    const keys = Object.keys(x).slice(0, 30);
+    valuesOf(x, keys).forEach((v, i) => found.push(...listsIn(v, [...at, keys[i]])));
+  }
   return found;
 }
 
@@ -213,18 +229,18 @@ function record(entry: Recorded, realm: Realm, self: unknown, args: unknown[]): 
     if (!replaying && args.length <= 6) entry.unwatch();
     return Reflect.apply(entry.fn, self, args);
   }
-  const found = inputsOf(entry, self, args);
-  const growable = [...found.lists, ...found.fields];
-  const shape = `${entry.key} ${growable.map((p) => p.join(".")).join()}`;
-  if (!growable.length || !claim(shape)) return Reflect.apply(entry.fn, self, args);
-  let sample: Sample;
+  let sample: Sample | undefined;
   try {
+    const found = inputsOf(entry, self, args);
+    const growable = [...found.lists, ...found.fields];
     copied = 0;
-    sample = { ...found, self, inputs: found.inputs.map((x) => copy(x, realm)) };
+    if (growable.length && claim(`${entry.key} ${growable.map((p) => p.join(".")).join()}`))
+      sample = { ...found, self, inputs: found.inputs.map((x) => copy(x, realm)) };
   } catch (e) {
-    if (!(e instanceof TooBig)) throw e;
-    return Reflect.apply(entry.fn, self, args);
+    // Whatever a test passes in, looking at it must never fail the test.
+    if (process.env.BENCHGUARD_DEBUG && !(e instanceof CantCopy)) console.error(e);
   }
+  if (!sample) return Reflect.apply(entry.fn, self, args);
   if (watching) {
     entry.samples.push(sample);
     return Reflect.apply(entry.fn, self, args);

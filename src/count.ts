@@ -208,17 +208,19 @@ export function countAt(scripts: Profiler.ScriptCoverage[], block: Block): numbe
 
 /** The line in the original source, if there's a way to tell: tsx, Jest and ts-node add a source map to the script. */
 function originalLine(source: string, line: number, column: number, path: string): number | undefined {
-  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)/.exec(source);
+  // The last one: a tool that changes the file once more adds its own after the one that was there.
+  const map = [...source.matchAll(/\/\/# sourceMappingURL=data:application\/json[^,]*;base64,([\w+/=]+)/g)].pop();
   if (map) {
     const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(line - 1, column - 1);
     return "originalLine" in entry ? entry.originalLine + 1 : undefined;
   }
-  // nyc puts the whole file on one line, without a map. But it counts every statement, cov_1a2b3c().s[7]++, and keeps where each one was.
-  const coverage = (globalThis as { __coverage__?: Record<string, { statementMap: Record<string, { start: { line: number } }> }> }).__coverage__?.[path];
-  if (!coverage) return;
+  // Older versions of nyc put the whole file on one line without a map. But they count every statement,
+  // cov_1a2b3c.s[7]++, and keep where each one was.
+  const covered = (globalThis as { __coverage__?: Record<string, { statementMap: Record<string, { start: { line: number } }> }> }).__coverage__?.[path];
+  if (!covered) return;
   const next = source.split("\n").slice(line - 1).join("\n").slice(column - 1);
   const statement = /\bcov_\w+(?:\(\))?\.s\[(\d+)\]/.exec(next);
-  return statement ? coverage.statementMap[statement[1]]?.start.line : undefined;
+  return statement ? covered.statementMap[statement[1]]?.start.line : undefined;
 }
 
 function sourceOf(script: Profiler.ScriptCoverage): string {

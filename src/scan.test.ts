@@ -574,6 +574,27 @@ it("exports", async () => {
   assert.match(out, /✗ lib\/named\.js:4\s+O\(n²\)/);
 });
 
+test("scan: doesn't run getters or proxies that a test passes in", () => {
+  const { status, out } = scan("getters", {
+    "lib/a.js": "exports.size = (x) => x.list.length;\n",
+    "tests/a.test.js": `const assert = require("assert");
+const { size } = require("../lib/a");
+let reads = 0;
+it("getter", () => {
+  const x = { list: [1, 2], get other() { reads++; return [1]; } };
+  assert.equal(size(x), 2);
+  assert.equal(size({ list: [1], deep: { a: { b: { c: { get d() { reads++; } } } } } }), 1);
+  assert.equal(size(new Proxy({ list: [1] }, { ownKeys() { reads++; throw new Error("no"); }, get(o, k) { return o[k]; } })), 1);
+  assert.equal(reads, 0);
+  size({ list: [1, 2, 3] });
+});
+`,
+  }, `${mocha} tests/*.js`);
+  assert.equal(status, 0);
+  assert.doesNotMatch(out, /tests failed/);
+  assert.match(out, /1 functions checked/);
+});
+
 test("scan: names the original line when a coverage tool rewrote the file", () => {
   // What nyc makes of a file: all on one line, with a counter in front of every statement.
   const { out } = scan("covered", {
