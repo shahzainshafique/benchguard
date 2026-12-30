@@ -173,7 +173,9 @@ export const takeCounts = () =>
  * like a getter, the loop is what needs fixing. So prefer code inside another
  * function, a loop or a callback, if it ran about as often.
  */
-export function busiest(scripts: Profiler.ScriptCoverage[]): Block | undefined {
+export function busiest(all: Profiler.ScriptCoverage[]): Block | undefined {
+  // Coverage tools (nyc, Jest) add a call to a counter of their own, cov_1a2b3c(), to every statement.
+  const scripts = all.map((s) => ({ ...s, functions: s.functions.filter((f) => !/^cov_\w+$/.test(f.functionName)) }));
   const most = (a: Block | undefined, b: Block) => (a && a.count >= b.count ? a : b);
   let top: Block | undefined;
   for (const script of scripts)
@@ -204,12 +206,21 @@ export function countAt(scripts: Profiler.ScriptCoverage[], block: Block): numbe
   return count;
 }
 
-/** The line in the original source, if the script carries a source map (tsx, Jest and ts-node add them). */
-function originalLine(source: string, line: number, column: number): number | undefined {
-  const map = /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,(\S+)/.exec(source);
-  if (!map) return;
-  const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(line - 1, column - 1);
-  return "originalLine" in entry ? entry.originalLine + 1 : undefined;
+/** The line in the original source, if there's a way to tell: tsx, Jest and ts-node add a source map to the script. */
+function originalLine(source: string, line: number, column: number, path: string): number | undefined {
+  // The last one: a tool that changes the file once more adds its own after the one that was there.
+  const map = [...source.matchAll(/\/\/# sourceMappingURL=data:application\/json[^,]*;base64,([\w+/=]+)/g)].pop();
+  if (map) {
+    const entry = new SourceMap(JSON.parse(Buffer.from(map[1], "base64").toString())).findEntry(line - 1, column - 1);
+    return "originalLine" in entry ? entry.originalLine + 1 : undefined;
+  }
+  // Older versions of nyc put the whole file on one line without a map. But they count every statement,
+  // cov_1a2b3c.s[7]++, and keep where each one was.
+  const covered = (globalThis as { __coverage__?: Record<string, { statementMap: Record<string, { start: { line: number } }> }> }).__coverage__?.[path];
+  if (!covered) return;
+  const next = source.split("\n").slice(line - 1).join("\n").slice(column - 1);
+  const statement = /\bcov_\w+(?:\(\))?\.s\[(\d+)\]/.exec(next);
+  return statement ? covered.statementMap[statement[1]]?.start.line : undefined;
 }
 
 function sourceOf(script: Profiler.ScriptCoverage): string {
@@ -226,7 +237,7 @@ function sourceOf(script: Profiler.ScriptCoverage): string {
 export function lineOfBlock(block: Block): string {
   const source = sourceOf(block.script);
   const before = source.slice(0, block.offset).split("\n");
-  const line = originalLine(source, before.length, before[before.length - 1].length + 1) ?? before.length;
+  const line = originalLine(source, before.length, before[before.length - 1].length + 1, toPath(block.script.url)) ?? before.length;
   return `${toPath(block.script.url)}:${line}`;
 }
 
@@ -238,7 +249,7 @@ export function lineOfCall(key: string, scripts: Profiler.ScriptCoverage[]): str
   const place = places.get(key);
   if (!place) return "";
   const script = scripts.find((s) => toPath(s.url) === place.path);
-  const line = script && originalLine(sourceOf(script), place.line, place.column);
+  const line = script && originalLine(sourceOf(script), place.line, place.column, place.path);
   return line ? `${place.path}:${line}` : place.shown;
 }
 

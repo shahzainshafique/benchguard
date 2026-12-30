@@ -150,15 +150,27 @@ const isPlain = (x: unknown): x is Record<string, unknown> => {
 };
 
 let copied = 0;
-class TooBig extends Error {}
+/** Too big to copy, or reading it would run the project's code, which a test may notice. */
+class CantCopy extends Error {}
+
+/** An object's own values, without calling getters or going through a Proxy. */
+function valuesOf(x: object, keys: string[]): unknown[] {
+  if (types.isProxy(x)) throw new CantCopy();
+  return keys.map((k) => {
+    const d = Object.getOwnPropertyDescriptor(x, k)!;
+    if (d.get || d.set) throw new CantCopy();
+    return d.value;
+  });
+}
 
 function copy(x: unknown, realm: Realm, depth = 0): unknown {
   if (depth > 6) return x;
-  if (++copied > MAX_COPIED) throw new TooBig();
+  if (++copied > MAX_COPIED || (typeof x === "object" && types.isProxy(x))) throw new CantCopy();
   if (Array.isArray(x)) return realm.Array.from(x.slice(0, 200), (y) => copy(y, realm, depth + 1));
   if (!isPlain(x)) return x;
   const out: Record<string, unknown> = new realm.Object() as Record<string, unknown>;
-  for (const [k, v] of Object.entries(x).slice(0, 200)) out[k] = copy(v, realm, depth + 1);
+  const keys = Object.keys(x).slice(0, 200);
+  valuesOf(x, keys).forEach((v, i) => { out[keys[i]] = copy(v, realm, depth + 1); });
   return out;
 }
 
@@ -166,10 +178,14 @@ type Path = (string | number)[];
 
 /** Where the non-empty lists are, up to three levels deep: ["0", "appointments"] is args[0].appointments. */
 function listsIn(x: unknown, at: Path = []): Path[] {
+  if (types.isProxy(x) && typeof x === "object") throw new CantCopy();
   const found: Path[] = at.length && Array.isArray(x) && x.length ? [at] : [];
   if (at.length > 3) return found;
-  const keys = Array.isArray(x) ? (at.length ? [0] : [...x.keys()]) : isPlain(x) ? Object.keys(x).slice(0, 30) : [];
-  for (const k of keys) found.push(...listsIn((x as Record<string | number, unknown>)[k], [...at, k]));
+  if (Array.isArray(x)) for (const k of at.length ? [0] : x.keys()) found.push(...listsIn(x[k], [...at, k]));
+  else if (isPlain(x)) {
+    const keys = Object.keys(x).slice(0, 30);
+    valuesOf(x, keys).forEach((v, i) => found.push(...listsIn(v, [...at, keys[i]])));
+  }
   return found;
 }
 
@@ -213,18 +229,18 @@ function record(entry: Recorded, realm: Realm, self: unknown, args: unknown[]): 
     if (!replaying && args.length <= 6) entry.unwatch();
     return Reflect.apply(entry.fn, self, args);
   }
-  const found = inputsOf(entry, self, args);
-  const growable = [...found.lists, ...found.fields];
-  const shape = `${entry.key} ${growable.map((p) => p.join(".")).join()}`;
-  if (!growable.length || !claim(shape)) return Reflect.apply(entry.fn, self, args);
-  let sample: Sample;
+  let sample: Sample | undefined;
   try {
+    const found = inputsOf(entry, self, args);
+    const growable = [...found.lists, ...found.fields];
     copied = 0;
-    sample = { ...found, self, inputs: found.inputs.map((x) => copy(x, realm)) };
+    if (growable.length && claim(`${entry.key} ${growable.map((p) => p.join(".")).join()}`))
+      sample = { ...found, self, inputs: found.inputs.map((x) => copy(x, realm)) };
   } catch (e) {
-    if (!(e instanceof TooBig)) throw e;
-    return Reflect.apply(entry.fn, self, args);
+    // Whatever a test passes in, looking at it must never fail the test.
+    if (process.env.BENCHGUARD_DEBUG && !(e instanceof CantCopy)) console.error(e);
   }
+  if (!sample) return Reflect.apply(entry.fn, self, args);
   if (watching) {
     entry.samples.push(sample);
     return Reflect.apply(entry.fn, self, args);
@@ -830,18 +846,32 @@ loader._load = function (request, parent, isMain) {
 const TAG = "?benchguard";
 const WRAP = "__benchguardWrap";
 const NAME = String.raw`[\p{ID_Start}$_][\p{ID_Continue}$]*`;
-const importers = new Map<string, Set<string>>();
+/** Which tests import a file, and how they write its path. */
+const importers = new Map<string, Map<string, string>>();
 
-/** Names a file seems to export, or import in braces. Wrong guesses are harmless: the rest passes through untouched. */
-function namesIn(path: string): string[] {
+const DEFAULT = /\bexport\s*(?:default\b|=)|\bas\s+default\b|\{[^{}]*\bdefault\b[^{}]*\}\s*from\b/;
+
+const nameList = (inside: string, side: 0 | 1) =>
+  inside.split(",").flatMap((part) => {
+    if (/^\s*type\s/.test(part)) return [];
+    const [from, to = from] = part.trim().split(/\s+as\s+/);
+    return [side ? to : from].filter((name) => new RegExp(`^${NAME}$`, "u").test(name));
+  });
+
+/**
+ * What a module exports, as far as its text tells. The stand-in must not add anything: some tests check the list.
+ * Names it misses pass through unwatched, except the default one, which would go missing. So that one is a yes when unsure.
+ */
+function exportsOf(path: string): { names: string[]; hasDefault: boolean } {
   const source = readFileSync(path, "utf8");
-  const names = [...source.matchAll(new RegExp(String.raw`\bexport\s+(?:async\s+)?(?:function\s*\*?|const|let|var|class)\s+(${NAME})`, "gu"))].map((m) => m[1]);
-  for (const [, , inside] of source.matchAll(/\b(import|export)\b[^{}"';]*\{([^}]*)\}/g))
-    for (const part of inside.split(",")) {
-      const [from, to] = part.trim().split(/\s+as\s+/);
-      for (const name of [from, to]) if (name && new RegExp(`^${NAME}$`, "u").test(name)) names.push(name);
-    }
-  return names;
+  const names = [...source.matchAll(new RegExp(String.raw`^\s*export\s+(?:async\s+)?(?:function\s*\*?|const|let|var|class)\s+(${NAME})`, "gmu"))].map((m) => m[1]);
+  for (const [, inside] of source.matchAll(/^\s*export\s*\{([^}]*)\}/gm)) names.push(...nameList(inside, 1));
+  // These come from another file, through `export *`. What a test imports by name has to be there.
+  for (const [test, request] of importers.get(path) ?? [])
+    for (const [, inside, from] of readFileSync(test, "utf8").matchAll(/\bimport\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g))
+      if (from === request) names.push(...nameList(inside, 0));
+  const isCommonJs = !/^\s*export\b/m.test(source);
+  return { names: [...new Set(names)].filter((n) => n !== "default" && !changes(source, n)), hasDefault: isCommonJs || DEFAULT.test(source) };
 }
 
 /** A variable other than a function can change later, and the stand-in would keep showing its old value. */
@@ -857,22 +887,19 @@ loader.registerHooks?.({
     const parent = context.parentURL?.startsWith("file:") ? toPath(context.parentURL) : "";
     if (!isTest(parent) || context.conditions?.includes("require")) return found;
     if (!isProjectCode(path) || !/\.[cm]?[jt]sx?$/.test(path) || found.url.includes("?")) return found;
-    importers.set(path, (importers.get(path) ?? new Set()).add(parent));
+    importers.set(path, (importers.get(path) ?? new Map()).set(parent, request));
     return { url: found.url + TAG, format: "module", shortCircuit: true };
   },
   load(url: string, context: object, next: Function) {
     if (!url.endsWith(TAG)) return next(url, context);
     const real = JSON.stringify(url.slice(0, -TAG.length));
     const path = toPath(url);
-    const code = readFileSync(path, "utf8");
-    const names = [...new Set([path, ...(importers.get(path) ?? [])].flatMap(namesIn))].filter(
-      (n) => n !== "default" && !changes(code, n),
-    );
+    const { names, hasDefault } = exportsOf(path);
     const source = [
       `export * from ${real};`,
       `import * as real from ${real};`,
       `const wrap = (name) => globalThis.${WRAP}(${JSON.stringify(path)}, name, real[name]);`,
-      `export default wrap("default");`,
+      ...(hasDefault ? [`export default wrap("default");`] : []),
       ...names.map((n, i) => `const v${i} = wrap(${JSON.stringify(n)}); export { v${i} as ${n} };`),
     ].join("\n");
     return { source, format: "module", shortCircuit: true };
