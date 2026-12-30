@@ -830,18 +830,32 @@ loader._load = function (request, parent, isMain) {
 const TAG = "?benchguard";
 const WRAP = "__benchguardWrap";
 const NAME = String.raw`[\p{ID_Start}$_][\p{ID_Continue}$]*`;
-const importers = new Map<string, Set<string>>();
+/** Which tests import a file, and how they write its path. */
+const importers = new Map<string, Map<string, string>>();
 
-/** Names a file seems to export, or import in braces. Wrong guesses are harmless: the rest passes through untouched. */
-function namesIn(path: string): string[] {
+const DEFAULT = /\bexport\s*(?:default\b|=)|\bas\s+default\b|\{[^{}]*\bdefault\b[^{}]*\}\s*from\b/;
+
+const nameList = (inside: string, side: 0 | 1) =>
+  inside.split(",").flatMap((part) => {
+    if (/^\s*type\s/.test(part)) return [];
+    const [from, to = from] = part.trim().split(/\s+as\s+/);
+    return [side ? to : from].filter((name) => new RegExp(`^${NAME}$`, "u").test(name));
+  });
+
+/**
+ * What a module exports, as far as its text tells. The stand-in must not add anything: some tests check the list.
+ * Names it misses pass through unwatched, except the default one, which would go missing. So that one is a yes when unsure.
+ */
+function exportsOf(path: string): { names: string[]; hasDefault: boolean } {
   const source = readFileSync(path, "utf8");
-  const names = [...source.matchAll(new RegExp(String.raw`\bexport\s+(?:async\s+)?(?:function\s*\*?|const|let|var|class)\s+(${NAME})`, "gu"))].map((m) => m[1]);
-  for (const [, , inside] of source.matchAll(/\b(import|export)\b[^{}"';]*\{([^}]*)\}/g))
-    for (const part of inside.split(",")) {
-      const [from, to] = part.trim().split(/\s+as\s+/);
-      for (const name of [from, to]) if (name && new RegExp(`^${NAME}$`, "u").test(name)) names.push(name);
-    }
-  return names;
+  const names = [...source.matchAll(new RegExp(String.raw`^\s*export\s+(?:async\s+)?(?:function\s*\*?|const|let|var|class)\s+(${NAME})`, "gmu"))].map((m) => m[1]);
+  for (const [, inside] of source.matchAll(/^\s*export\s*\{([^}]*)\}/gm)) names.push(...nameList(inside, 1));
+  // These come from another file, through `export *`. What a test imports by name has to be there.
+  for (const [test, request] of importers.get(path) ?? [])
+    for (const [, inside, from] of readFileSync(test, "utf8").matchAll(/\bimport\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g))
+      if (from === request) names.push(...nameList(inside, 0));
+  const isCommonJs = !/^\s*export\b/m.test(source);
+  return { names: [...new Set(names)].filter((n) => n !== "default" && !changes(source, n)), hasDefault: isCommonJs || DEFAULT.test(source) };
 }
 
 /** A variable other than a function can change later, and the stand-in would keep showing its old value. */
@@ -857,22 +871,19 @@ loader.registerHooks?.({
     const parent = context.parentURL?.startsWith("file:") ? toPath(context.parentURL) : "";
     if (!isTest(parent) || context.conditions?.includes("require")) return found;
     if (!isProjectCode(path) || !/\.[cm]?[jt]sx?$/.test(path) || found.url.includes("?")) return found;
-    importers.set(path, (importers.get(path) ?? new Set()).add(parent));
+    importers.set(path, (importers.get(path) ?? new Map()).set(parent, request));
     return { url: found.url + TAG, format: "module", shortCircuit: true };
   },
   load(url: string, context: object, next: Function) {
     if (!url.endsWith(TAG)) return next(url, context);
     const real = JSON.stringify(url.slice(0, -TAG.length));
     const path = toPath(url);
-    const code = readFileSync(path, "utf8");
-    const names = [...new Set([path, ...(importers.get(path) ?? [])].flatMap(namesIn))].filter(
-      (n) => n !== "default" && !changes(code, n),
-    );
+    const { names, hasDefault } = exportsOf(path);
     const source = [
       `export * from ${real};`,
       `import * as real from ${real};`,
       `const wrap = (name) => globalThis.${WRAP}(${JSON.stringify(path)}, name, real[name]);`,
-      `export default wrap("default");`,
+      ...(hasDefault ? [`export default wrap("default");`] : []),
       ...names.map((n, i) => `const v${i} = wrap(${JSON.stringify(n)}); export { v${i} as ${n} };`),
     ].join("\n");
     return { source, format: "module", shortCircuit: true };

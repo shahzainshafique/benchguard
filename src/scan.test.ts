@@ -552,6 +552,46 @@ exports.matches = (list) => list.map((a) => {
   assert.match(out, /1 line to look at\. 2 functions checked/);
 });
 
+test("scan: ES modules export exactly what they did", { skip: !("registerHooks" in Module) }, () => {
+  const { status, out } = scan("names", {
+    "package.json": JSON.stringify({ type: "module", scripts: { test: `${mocha} tests/*.js` } }),
+    "lib/named.js": '// By default, `export const nope = 1` is only an example.\nexport { unique as dedupe };\nfunction unique(xs) {\n  return xs.filter((x, i) => xs.indexOf(x) === i);\n}\nexport const one = 1;\n',
+    "lib/all.js": 'export * from "./named.js";\nexport default function all(xs) { return xs.length; }\n',
+    "tests/a.test.js": `import assert from "node:assert";
+import { join } from "node:path";
+import { dedupe } from "../lib/named.js";
+import all, { one } from "../lib/all.js";
+it("exports", async () => {
+  assert.deepEqual(Object.keys(await import("../lib/named.js")).sort(), ["dedupe", "one"]);
+  assert.deepEqual(Object.keys(await import("../lib/all.js")).sort(), ["dedupe", "default", "one"]);
+  assert.ok(join && one === 1 && all([1]) === 1);
+  dedupe(["a", "b"]);
+});
+`,
+  });
+  assert.equal(status, 0);
+  assert.doesNotMatch(out, /tests failed/);
+  assert.match(out, /✗ lib\/named\.js:4\s+O\(n²\)/);
+});
+
+test("scan: names the original line when a coverage tool rewrote the file", () => {
+  // What nyc makes of a file: all on one line, with a counter in front of every statement.
+  const { out } = scan("covered", {
+    "lib/a.js": "// a comment\nexports.unique = (list) => list.filter((x, i) => {\n  return list.findIndex((y) => y === x) === i;\n});\n",
+    "tests/a.test.js": `const Module = require("module");
+const path = require.resolve("../lib/a");
+const at = (line) => ({ start: { line, column: 0 } });
+global.__coverage__ = { [path]: { statementMap: { 0: at(2), 1: at(2), 2: at(3), 3: at(3) }, s: { 0: 0, 1: 0, 2: 0, 3: 0 } } };
+const js = Module._extensions[".js"];
+Module._extensions[".js"] = (m, file) => file !== path ? js(m, file) : m._compile(
+  "function cov_1a2b(){return global.__coverage__[" + JSON.stringify(path) + "];}cov_1a2b().s[0]++;exports.unique=list=>{cov_1a2b().s[1]++;return list.filter((x,i)=>{cov_1a2b().s[2]++;return list.findIndex(y=>{cov_1a2b().s[3]++;return y===x;})===i;});};", file);
+const { unique } = require("../lib/a");
+it("unique", () => { unique(["a", "b"]); });
+`,
+  }, `${mocha} tests/*.js`);
+  assert.match(out, /✗ lib\/a\.js:3\s+O\(n²\)/);
+});
+
 test("scan: says so when it can't follow the test runner", () => {
   const { status, out } = scan("unknown", {}, 'node -e "0"');
   assert.equal(status, 0);
