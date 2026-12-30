@@ -165,7 +165,7 @@ function valuesOf(x: object, keys: string[]): unknown[] {
 
 function copy(x: unknown, realm: Realm, depth = 0): unknown {
   if (depth > 6) return x;
-  if (++copied > MAX_COPIED || types.isProxy(x)) throw new CantCopy();
+  if (++copied > MAX_COPIED || (typeof x === "object" && types.isProxy(x))) throw new CantCopy();
   if (Array.isArray(x)) return realm.Array.from(x.slice(0, 200), (y) => copy(y, realm, depth + 1));
   if (!isPlain(x)) return x;
   const out: Record<string, unknown> = new realm.Object() as Record<string, unknown>;
