@@ -222,9 +222,9 @@ function whyNothing(rows: Row[]): string {
   if (rows.length)
     return (
       "no test passed a list straight to one of your functions." +
-      ("registerHooks" in Module ? "" : " Tests written as ES modules also need Node 22.15 or newer.")
+      ("registerHooks" in Module || rows.some((x) => "vitest" in x) ? "" : " Tests written as ES modules also need Node 22.15 or newer.")
     );
-  return "benchguard couldn't follow your tests. It works with Jest, Mocha, Jasmine, tape, AVA and node --test, but not Vitest or Bun yet.";
+  return "benchguard couldn't follow your tests. It works with Jest, Vitest, Mocha, Jasmine, tape, AVA and node --test, but not with Bun, or with Vitest's browser mode and vmThreads and vmForks pools.";
 }
 
 function report(rows: Row[], failed: boolean): void {
@@ -252,6 +252,6 @@ function report(rows: Row[], failed: boolean): void {
   if (failed)
     console.log(
       yellow("  ! some of your tests failed, so code they didn't reach wasn't checked. If they pass on their own, they\n") +
-        yellow("    probably have a time limit: counting steps makes everything slower."),
+        yellow("    probably have a time or memory limit, and counting steps uses more of both."),
     );
 }

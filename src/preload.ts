@@ -5,7 +5,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { promiseHooks } from "node:v8";
 import { types } from "node:util";
 import vm from "node:vm";
-import { busiest, countAt, countExactly, describe, lineOfCall, lineOfBlock, patchWalks, startCounting, takeCounts, toPath } from "./count.js";
+import { isMainThread, threadId } from "node:worker_threads";
+import { busiest, countAt, countExactly, describe, lineOfCall, lineOfBlock, patchWalks, startCounting, takeCounts, toPath, viteGetters } from "./count.js";
 import { guard, installGuard, onPromise } from "./guard.js";
 import { TEST_PATH } from "./paths.js";
 
@@ -15,7 +16,7 @@ import { TEST_PATH } from "./paths.js";
  * calls those functions again with longer lists, counting the steps.
  *
  * This file is loaded into every Node process the test command starts, so it
- * does nothing until Jest or a test file shows up.
+ * does nothing until Jest, Vitest or a test file shows up.
  */
 
 export interface Finding {
@@ -41,7 +42,7 @@ export type Row =
   | { exists: string }
   | { was: string; slow: boolean; steps: number }
   /** A test runner this could follow, or one it couldn't. */
-  | { watching: true }
+  | { watching: true; vitest?: true }
   | { unsupported: string };
 
 const SIZES = [50, 100, 200];
@@ -70,7 +71,14 @@ const MAX_BUDGET_MS = 60_000;
 
 const root = process.cwd();
 const outDir = process.env.BENCHGUARD_SCAN_OUT ?? root;
-const outFile = join(outDir, `${process.pid}.jsonl`);
+const outFile = join(outDir, `${process.pid}-${threadId}.jsonl`);
+// Kept from before the tests can replace them or take them away.
+const { Reflect } = globalThis;
+const clock = performance.now.bind(performance);
+const { now } = Date;
+const runInThisContext = vm.runInThisContext;
+/** The process that hands the test files out to others. */
+const isVitestItself = isMainThread && /[\\/]vitest(\.mjs)?$/.test(process.argv[1] ?? "");
 const isOurs = (path: string) => path.startsWith(root) && !path.includes("node_modules");
 const isTest = (path: string) => isOurs(path) && TEST_PATH.test(relative(root, path));
 const isProjectCode = (path: string) => isOurs(path) && !isTest(path);
@@ -352,13 +360,13 @@ function run(
       started = false;
       let ok = true;
       let result: unknown;
-      since = performance.now();
+      since = clock();
       try {
         result = Reflect.apply(job.entry.fn, self, args);
       } catch {
         ok = false;
       }
-      const ms = performance.now() - since;
+      const ms = clock() - since;
       if (started) job.entry.async = true;
       else if (ok) {
         job.entry.ran = true;
@@ -374,10 +382,10 @@ function run(
     while (i < jobs.length) {
       const first = i;
       try {
-        guard(() => vm.runInThisContext("globalThis.__benchguardRun()", { timeout: limit }));
+        guard(() => runInThisContext("globalThis.__benchguardRun()", { timeout: limit }));
       } catch {
         // Out of time. Unless the ones before it used most of that up: then it goes again, with all the time to itself.
-        if (i < jobs.length && (i === first || performance.now() - since >= limit)) onLong(jobs[i++]);
+        if (i < jobs.length && (i === first || clock() - since >= limit)) onLong(jobs[i++]);
       }
     }
   } finally {
@@ -496,12 +504,12 @@ const write = (row: Row) => appendFileSync(outFile, JSON.stringify(row) + "\n");
  * there's no need to count. A busy machine only makes calls look slower, which costs a count but hides nothing.
  */
 function leastTime(): number {
-  const loop = vm.runInThisContext("(n) => { let i = 0; while (i < n) i++; }", { filename: "benchguard-loop" }) as (n: number) => void;
+  const loop = runInThisContext("(n) => { let i = 0; while (i < n) i++; }", { filename: "benchguard-loop" }) as (n: number) => void;
   let least = Infinity;
   for (let i = 0; i < 40; i++) {
-    const t = performance.now();
+    const t = clock();
     loop(MIN_STEPS);
-    least = Math.min(least, performance.now() - t);
+    least = Math.min(least, clock() - t);
   }
   return least * 0.7;
 }
@@ -511,9 +519,10 @@ function replayAll(entries: Recorded[], realm: Realm, budget = FILE_BUDGET_MS): 
   // Only now, so the tests themselves run at full speed.
   countExactly(true);
   try {
-    replayEach(entries, realm, Date.now() + budget);
+    replayEach(entries, realm, now() + budget);
   } finally {
-    countExactly(false);
+    // This is a setting of the whole process, and another thread may be counting right now.
+    if (isMainThread) countExactly(false);
   }
   for (const entry of entries)
     if ((entry.late || entry.slow.length) && !entry.async) write({ unfinished: entry.id });
@@ -562,7 +571,7 @@ function replayEach(entries: Recorded[], realm: Realm, deadline: number): void {
   const found = new Set<string>();
   /** The jobs still worth running. Notes the ones there's no time for. */
   const left = (jobs: Job[]) => {
-    const isOver = Date.now() >= deadline;
+    const isOver = now() >= deadline;
     return jobs.filter(({ entry, id }) => {
       if (entry.async || reported.has(id)) return false;
       if (!isOver && entry.spent < FUNCTION_BUDGET_MS) return true;
@@ -573,9 +582,9 @@ function replayEach(entries: Recorded[], realm: Realm, deadline: number): void {
   const inspect = (jobs: Job[], long = false) => {
     for (const job of jobs) {
       if (!left([job]).length) continue;
-      const start = performance.now();
+      const start = clock();
       const { finding } = look(job, realm, long);
-      job.entry.spent += performance.now() - start;
+      job.entry.spent += clock() - start;
       if (!finding) continue;
       reported.add(job.id);
       if (!found.has(finding.line)) write({ finding });
@@ -777,27 +786,33 @@ let jest = false;
 
 function sawTest(path: string): void {
   // The same file comes past more than once: when it's looked up, and again when it's loaded.
-  if (jest || testFiles.has(path)) return;
+  if (jest || isVitestItself || testFiles.has(path)) return;
   testFiles.add(path);
   if (testFiles.size > 1) return;
-  // Before any project code loads. See startCounting() for what goes wrong otherwise.
+  begin();
+  // When the process ends, so nothing the replay starts can carry on after it.
+  process.on("exit", () => replayQuietly(Math.min(MAX_BUDGET_MS, testFiles.size * FILE_BUDGET_MS)));
+}
+
+/** Before any project code loads. See startCounting() for what goes wrong otherwise. */
+function begin(vitest?: true): void {
   startCounting();
   installGuard();
-  write({ watching: true });
-  // When the process ends, so nothing the replay starts can carry on after it.
-  process.on("exit", () => {
-    const { log, info, warn, error, debug } = console;
-    const quiet = () => {};
-    Object.assign(console, { log: quiet, info: quiet, warn: quiet, error: quiet, debug: quiet });
-    try {
-      replayAll(entriesOf(known), globalThis, Math.min(MAX_BUDGET_MS, testFiles.size * FILE_BUDGET_MS));
-    } catch (e) {
-      if (process.env.BENCHGUARD_DEBUG) error(e);
-    } finally {
-      // Some runners, tape for one, print their summary after this.
-      Object.assign(console, { log, info, warn, error, debug });
-    }
-  });
+  write({ watching: true, vitest });
+}
+
+function replayQuietly(budget: number): void {
+  const { log, info, warn, error, debug } = console;
+  const quiet = () => {};
+  Object.assign(console, { log: quiet, info: quiet, warn: quiet, error: quiet, debug: quiet });
+  try {
+    replayAll(entriesOf(known), globalThis, budget);
+  } catch (e) {
+    if (process.env.BENCHGUARD_DEBUG) error(e);
+  } finally {
+    // Some runners, tape for one, print their summary after this.
+    Object.assign(console, { log, info, warn, error, debug });
+  }
 }
 
 const loader = Module as unknown as {
@@ -907,3 +922,104 @@ loader.registerHooks?.({
 });
 (globalThis as Record<string, unknown>)[WRAP] = (path: string, name: string, value: unknown) =>
   wrapExports(value, path, name === "default" ? basename(path).replace(/\.\w+$/, "") : name, known, globalThis);
+
+// --- Vitest ---
+
+/** Vitest runs every project file as `async (names) => {{ the code }}`, through vm.runInThisContext(). */
+const VITEST_FILE = /^'use strict';async \(([^)]*)\)=>\{\{/;
+const VITE_GETTER =
+  /(?<=__vite_ssr_exportName__\("[^"]*", )\(\) => \{|(?<=Object\.defineProperty\(__vite_ssr_exports__, "[^"]*", \{ enumerable: true, configurable: true, )get ?\(\)/g;
+type VitestHooks = { afterAll(run: () => void, timeout: number): void };
+type VitestWorker = {
+  filepath?: string;
+  config?: { testTimeout?: number; hookTimeout?: number };
+  evaluatedModules?: { getModulesByFile?(file: string): Iterable<{ meta?: { sourceMap?: string } }> | undefined };
+};
+const vitest = globalThis as { __vitest_index__?: VitestHooks; __vitest_worker__?: VitestWorker };
+
+vm.runInThisContext = function (code: string, options?: vm.RunningCodeOptions | string) {
+  const names = VITEST_FILE.exec(code)?.[1].split(",");
+  const file = typeof options === "string" ? options : options?.filename;
+  const path = names && file ? toPath(file) : "";
+  if (!names || !isOurs(path)) return runInThisContext(code, options);
+  if (!testFiles.size) begin(true);
+  allowSlowTests();
+  const isRunning = toPath(vitest.__vitest_worker__?.filepath ?? "") === path;
+  testFiles.add(path);
+  viteGetters.set(path, new Set([...code.matchAll(VITE_GETTER)].map((m) => m.index)));
+  const body = runInThisContext(code + separateMap(file as string, code), options) as (...values: unknown[]) => Promise<void>;
+  return async (...values: unknown[]) => {
+    // First in line to be last: hooks at the end of a test file run in reverse. A worker is stopped without an
+    // "exit" event, so there's no later chance.
+    if (isRunning) vitest.__vitest_index__?.afterAll(replayFile, MAX_BUDGET_MS);
+    await body(...values);
+    const exports = values[names.indexOf("__vite_ssr_exports__")];
+    if (!isRunning && !isTest(path) && exports && typeof exports === "object") wrapVitest(exports, path);
+  };
+} as typeof vm.runInThisContext;
+
+/** Vitest 5 keeps the source map apart from the code. This is how it puts it back for a debugger. */
+function separateMap(file: string, code: string): string {
+  if (code.includes("//# sourceMappingURL=")) return "";
+  for (const { meta } of vitest.__vitest_worker__?.evaluatedModules?.getModulesByFile?.(file) ?? []) {
+    if (meta?.sourceMap) return `\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(meta.sourceMap).toString("base64")}`;
+  }
+  return "";
+}
+
+/** Counting makes everything slower, and a test that takes too long would fail. */
+function allowSlowTests(): void {
+  const config = vitest.__vitest_worker__?.config;
+  if (config?.testTimeout) config.testTimeout = Math.max(config.testTimeout, 60_000);
+  if (config?.hookTimeout) config.hookTimeout = Math.max(config.hookTimeout, 60_000);
+}
+
+function replayFile(): void {
+  replayQuietly(FILE_BUDGET_MS);
+  // With `isolate: false` the next test file goes on with the same functions.
+  for (const { entry } of known.values()) entry.samples = [];
+}
+
+/** What a module exports are getters here, and everyone who imports it asks them again each time. */
+function wrapVitest(exports: object, path: string): void {
+  const file = basename(path).replace(/\.\w+$/, "");
+  for (const [key, d] of Object.entries(Object.getOwnPropertyDescriptors(exports))) {
+    if (!d.configurable || !d.enumerable) continue;
+    const real = d.get ?? (() => d.value as unknown);
+    let from: unknown;
+    let to: unknown;
+    const get = () => {
+      const value = real();
+      if (value !== from) {
+        from = value;
+        // Only classes from this very file. The others could be a library's.
+        to = isClass(value) && !isWrittenIn(path, value) ? value : wrapExports(value, path, key === "default" ? file : key, known, globalThis);
+      }
+      return to;
+    };
+    try {
+      get(); // now, so methods are recorded from the first call
+      if (d.get) Object.defineProperty(exports, key, { ...d, get });
+      else Object.defineProperty(exports, key, { ...d, value: to });
+    } catch {
+      // A value that isn't there yet.
+    }
+  }
+}
+
+if (isVitestItself) {
+  const [node, script, ...args] = process.argv;
+  if (args[0] === "watch" || args[0] === "dev") args[0] = "run";
+  // `--coverage.reporter text` is two arguments. `--coverage some.test.ts` is not.
+  const isDropped = (a: string) => /^(-w|--watch|--coverage)(=|$)|^--coverage\./.test(a);
+  const isValue = (a: string, before = "") => /^--coverage\.\w+$/.test(before) && !a.startsWith("-");
+  process.argv = [
+    node,
+    script,
+    ...args.filter((a, i) => !isDropped(a) && !isValue(a, args[i - 1])),
+    // Before version 3, Vitest waits for changes after the tests even when nobody is there to make them.
+    "--watch=false",
+    // Coverage reads the same counters, and both would end up with half of them.
+    "--no-coverage",
+  ];
+}
