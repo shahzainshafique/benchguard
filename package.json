@@ -46,6 +46,7 @@
     "quadratic",
     "performance-testing",
     "jest",
+    "vitest",
     "mocha"
   ],
   "license": "MIT",
