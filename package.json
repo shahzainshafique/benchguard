@@ -1,6 +1,6 @@
 {
   "name": "benchguard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Find the lines that get slow as your data grows, using the tests you already have. Also fails CI when a change makes your code slower.",
   "type": "module",
   "main": "./dist/index.js",
@@ -46,6 +46,7 @@
     "quadratic",
     "performance-testing",
     "jest",
+    "vitest",
     "mocha"
   ],
   "license": "MIT",
