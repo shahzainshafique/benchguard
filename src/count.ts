@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
 import { Session, type Profiler } from "node:inspector";
 import { SourceMap } from "node:module";
-import { relative } from "node:path";
+import { normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { fitGrowth, type BenchFn, type Work } from "./index.js";
+
+/** Tests can take the global one away. */
+const { Reflect } = globalThis;
 
 /**
  * Counts how many steps code takes instead of timing it. The answer is the same
@@ -154,7 +157,8 @@ function callerOf(wrapper: Function): string {
 }
 
 export function toPath(url: string): string {
-  return url.startsWith("file:") ? fileURLToPath(url.replace(/[?#].*$/, "")) : url;
+  // Vitest writes C:/like/this on Windows.
+  return url.startsWith("file:") ? fileURLToPath(url.replace(/[?#].*$/, "")) : normalize(url);
 }
 
 interface Block {
@@ -169,13 +173,22 @@ export const takeCounts = () =>
   );
 
 /**
+ * Where the small functions start that Vite adds to a file, by path. One runs on every use of something imported, so
+ * without this they'd come out as the busiest line all the time.
+ */
+export const viteGetters = new Map<string, Set<number>>();
+
+/**
  * The block that ran most. When that's a small function called from a loop,
  * like a getter, the loop is what needs fixing. So prefer code inside another
  * function, a loop or a callback, if it ran about as often.
  */
 export function busiest(all: Profiler.ScriptCoverage[]): Block | undefined {
   // Coverage tools (nyc, Jest) add a call to a counter of their own, cov_1a2b3c(), to every statement.
-  const scripts = all.map((s) => ({ ...s, functions: s.functions.filter((f) => !/^cov_\w+$/.test(f.functionName)) }));
+  const scripts = all.map((s) => {
+    const getters = viteGetters.size ? viteGetters.get(toPath(s.url)) : undefined;
+    return { ...s, functions: s.functions.filter((f) => !/^cov_\w+$/.test(f.functionName) && !getters?.has(f.ranges[0].startOffset)) };
+  });
   const most = (a: Block | undefined, b: Block) => (a && a.count >= b.count ? a : b);
   let top: Block | undefined;
   for (const script of scripts)
@@ -236,8 +249,13 @@ function sourceOf(script: Profiler.ScriptCoverage): string {
 /** "file:line" of a block in the original source. */
 export function lineOfBlock(block: Block): string {
   const source = sourceOf(block.script);
-  const before = source.slice(0, block.offset).split("\n");
-  const line = originalLine(source, before.length, before[before.length - 1].length + 1, toPath(block.script.url)) ?? before.length;
+  // What comes after an `if` starts right behind its closing brace. Name the next line that does something.
+  const gap = /^(?:[\s;]|\/\/.*|\/\*[^]*?\*\/)*/.exec(source.slice(block.offset, block.offset + 2000))![0].length;
+  const before = source.slice(0, block.offset + gap).split("\n");
+  // Vitest puts `async (...) => {{` in front of the first line, and its source map doesn't know.
+  const added = before.length === 1 ? (/^'use strict';async \([^)]*\)=>\{\{/.exec(source)?.[0].length ?? 0) : 0;
+  const column = Math.max(1, before[before.length - 1].length + 1 - added);
+  const line = originalLine(source, before.length, column, toPath(block.script.url)) ?? before.length;
   return `${toPath(block.script.url)}:${line}`;
 }
 

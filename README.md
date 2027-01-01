@@ -42,8 +42,10 @@ the lines whose work grows much faster than the data:
       20,000 items   about 201,000,000 steps
 ```
 
-It works with Jest, Mocha, Jasmine, tape, AVA and `node --test`. Vitest and Bun
-aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
+It works with Jest, Vitest, Mocha, Jasmine, tape, AVA and `node --test`. Bun isn't
+supported yet, and neither are Vitest's browser mode and its `vmThreads` and
+`vmForks` pools. Except with Vitest, tests written as ES modules need Node 22.15
+or newer.
 
 ### Only what your pull request made slow
 

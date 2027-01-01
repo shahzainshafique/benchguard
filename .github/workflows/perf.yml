@@ -29,6 +29,13 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/jest26" --no-audit --no-fund jest@26
           JEST_BIN="$RUNNER_TEMP/jest26/node_modules/jest/bin/jest.js" npx tsx src/scan.test.ts
+      - name: Vitest tests again with the oldest and newest Vitest
+        shell: bash
+        run: |
+          for version in 0.34 ${{ matrix.node > 18 && '5' || '' }}; do
+            npm install --prefix "$RUNNER_TEMP/vitest$version" --no-audit --no-fund vitest@$version
+            VITEST_BIN="$RUNNER_TEMP/vitest$version/node_modules/vitest/vitest.mjs" npx tsx --test-name-pattern itest src/scan.test.ts
+          done
 
   bench:
     runs-on: ubuntu-latest

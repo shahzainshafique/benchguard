@@ -7,6 +7,9 @@ import net from "node:net";
 import timers from "node:timers";
 import { promiseHooks } from "node:v8";
 
+/** Tests can take the global one away. */
+const { Reflect } = globalThis;
+
 /**
  * Replaying a function with made-up data must not touch anything real: no
  * files, no processes, no network, no database.
@@ -61,6 +64,11 @@ export function installGuard(): void {
   wrap(globalThis, [...TIMERS, "queueMicrotask"]);
   wrap(timers, TIMERS);
   syncBuiltinESMExports();
+  // What a replay started can also fail later, like a stream that was closed already. That isn't a failed test.
+  const { emit } = process;
+  process.emit = function (this: NodeJS.Process, ...args: unknown[]) {
+    return (args[0] === "uncaughtException" && inside.getStore()) || Reflect.apply(emit, this, args);
+  } as typeof emit;
 }
 
 /** Run something with every way out of the process blocked. */

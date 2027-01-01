@@ -14,8 +14,10 @@ const tsc = spawnSync(process.execPath, ["node_modules/typescript/bin/tsc", "--o
 assert.equal(tsc.status, 0, tsc.stdout);
 writeFileSync(join(root, "tool", "package.json"), '{"type":"module"}');
 
-// CI also points this at an old Jest.
+// CI also points these at an old Jest, and at the oldest and newest Vitest.
 const jest = process.env.JEST_BIN ?? resolve("node_modules/jest/bin/jest.js");
+const vitestBin = process.env.VITEST_BIN ?? resolve("node_modules/vitest/vitest.mjs");
+const vitest = `node "${vitestBin}"`;
 const mocha = `node "${resolve("node_modules/mocha/bin/mocha.js")}"`;
 
 /** `args` is what to pass to Jest, or a whole other test command. */
@@ -196,6 +198,84 @@ for (const [name, command] of [["mocha", `${mocha} tests/*.js`], ["node-test", "
   });
 }
 
+const TYPED = `import { STEP } from "./tax";
+import { writeFileSync } from "node:fs";
+
+interface Slot { id: string; day: number; time: string }
+type Doctor = { appointments: Slot[] };
+
+export function dayTimes(doctor: Doctor, day: number): string[] {
+  return doctor.appointments
+    .filter((a, i, all) => all.findIndex((b) => b.id === a.id) === i && a.day === day)
+    .map((a) => a.time);
+}
+
+export const freeTimes = (times: string[], bookings: string[]) =>
+  times.filter((t) => !bookings.includes(t));
+
+export function save(list: number[]) {
+  writeFileSync("saved-" + list.length + ".txt", "x");
+  return list.filter((a) => list.findIndex((b) => a === b) >= 0);
+}
+
+// Every use of something imported goes through a getter of Vite's, so those run more often than the loop.
+export const totals = (prices: number[]) => {
+  let sum = 0;
+  for (const a of prices) {
+    for (const b of prices) {
+      sum += a * STEP + b * STEP + (a % STEP) + (b % STEP) + STEP;
+    }
+  }
+  return sum;
+};
+
+export default function unique(list: string[]) {
+  const out: string[] = [];
+  for (const x of list) {
+    if (!out.includes(x)) out.push(x);
+  }
+  return out;
+}
+`;
+const TYPED_TEST = `import * as all from "../lib/slots";
+import unique, { dayTimes, freeTimes, save, totals } from "../lib/slots";
+it("dayTimes", () => expect(dayTimes({ appointments: [{ id: "a", day: 1, time: "9" }, { id: "b", day: 1, time: "10" }] }, 1)).toEqual(["9", "10"]));
+it("freeTimes", () => expect(freeTimes(["9:00", "12:00"], ["9:00"])).toEqual(["12:00"]));
+it("save", () => expect(save([1, 2])).toEqual([1, 2]));
+it("totals", () => expect(totals([1, 2])).toBe(16));
+it("unique", () => expect(unique(["a", "b", "a"])).toEqual(["a", "b"]));
+it("spies still work", () => {
+  const spy = vi.spyOn(all, "totals").mockReturnValue(7);
+  expect(all.totals([1])).toBe(7);
+  spy.mockRestore();
+  expect(all.totals([1])).toBe(3);
+});
+it("without Reflect", () => {
+  vi.stubGlobal("Reflect", undefined);
+  expect(freeTimes(["1"], [])).toEqual(["1"]);
+  vi.unstubAllGlobals();
+});
+it("fake timers stay on", () => void vi.useFakeTimers());
+`;
+
+// The second one would wait for changes forever, and asks for coverage, which reads the same counters as the scan.
+for (const args of ["", "watch --coverage.reporter text --coverage", "--no-isolate", "--pool=threads"]) {
+  const isNotYet = args.startsWith("--pool") && /"version": "0/.test(readFileSync(join(dirname(vitestBin), "package.json"), "utf8"));
+  test(`scan: follows Vitest, in TypeScript (${args})`, { skip: isNotYet }, () => {
+    const files = { "lib/slots.ts": TYPED, "lib/tax.ts": "export const STEP = 1;\n", "tests/slots.test.ts": TYPED_TEST };
+    const more = { "tests/more.test.ts": 'import { freeTimes } from "../lib/slots";\nit("more", () => expect(freeTimes(["1"], ["2"])).toEqual(["1"]));\n' };
+    const { dir, status, out } = scan(`vitest${args}`, { ...files, ...more }, `${vitest} ${args} --globals`);
+    assert.equal(status, 0, out);
+    assert.doesNotMatch(out, /tests failed/);
+    assert.match(out, /✗ lib\/slots\.ts:9\s+O\(n²\)[^✗]*20,100 steps[^✗]*doctor\.appointments in dayTimes\(\)/);
+    assert.match(out, /✗ lib\/slots\.ts:14\s+O\(n²\)[^✗]*times and bookings in freeTimes\(\)/);
+    assert.match(out, /✗ lib\/slots\.ts:25\s+O\(n²\)[^✗]*40,000 steps[^✗]*prices in totals\(\)/);
+    assert.match(out, /✗ lib\/slots\.ts:35\s+O\(n²\)[^✗]*list in unique\(\)/);
+    assert.match(out, /4 lines to look at/);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("saved-")), ["saved-2.txt"]);
+  });
+}
+
 const CLASSES = `const { Box } = require("boxes");
 const same = (a, b) => a === b;
 class Cart {
@@ -255,7 +335,7 @@ it("others", () => {
 it("a library's class is left alone", () => assert.equal(Box.prototype.open, Box.original));
 `;
 
-for (const [name, command] of [["jest", "--runInBand"], ["mocha", `${mocha} tests/*.js`]]) {
+for (const [name, command] of [["jest", "--runInBand"], ["mocha", `${mocha} tests/*.js`], ["vitest", `${vitest} --globals`]]) {
   test(`scan: checks class methods (${name})`, () => {
     const { status, out } = scan(`classes-${name}`, {
       "lib/cart.js": CLASSES,
@@ -644,4 +724,15 @@ test("guard: blocks writes while replaying, even through functions and sockets t
   assert.equal(got, "good");
   socket.destroy();
   server.close();
+});
+
+test("guard: an error that comes after the replay doesn't fail the tests", async () => {
+  installGuard();
+  let ran = false;
+  guard(() => fs.readFile("package.json", () => {
+    ran = true;
+    throw new Error("late");
+  }));
+  for (let i = 0; i < 100 && !ran; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ran);
 });
