@@ -8,6 +8,105 @@
 
 ### Your tests check if the code is *correct*. Nothing checks if it's still *fast*.
 
+benchguard finds the lines that get slow as your data grows. It uses the tests
+you already have, so there's nothing to write:
+
+```bash
+npx benchguard scan
+```
+
+![benchguard scans nedb and names one slow line, lib/model.js:331](https://raw.githubusercontent.com/shahzainshafique/benchguard/main/docs/scan.gif)
+
+*A real scan of [nedb](https://github.com/louischatriot/nedb), a JavaScript
+database, with nothing cut. Because of that line, adding 20,000 values to a list
+of 20,000 takes about 6 seconds.*
+
+**It finds real problems.** I ran it on 168 popular npm packages and it found nine
+slowdowns worth fixing, in lodash, jsonata, cli-table3 and four others.
+[Read what it found](https://shahzainshafique.github.io/blog/posts/slow-code-in-npm-packages.html).
+
+[Scan your tests](#scan-your-tests) ·
+[Check a pull request](#only-what-your-pull-request-made-slow) ·
+[Fail the build when code gets slower](#fail-the-build-when-code-gets-slower) ·
+[API](#api)
+
+## Scan your tests
+
+It runs your tests, calls the same functions again with longer lists, and names
+the lines whose work grows much faster than the data:
+
+```
+  ✗ lib/schedule.js:64   O(n²)
+      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
+      200 items      20,100 steps
+      20,000 items   about 201,000,000 steps
+```
+
+It works with Jest, Mocha, Jasmine, tape, AVA and `node --test`. Vitest and Bun
+aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
+
+### Only what your pull request made slow
+
+```
+npx benchguard scan --since main
+```
+
+```
+  ✗ lib/schedule.js:64   O(n²)
+      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
+      200 items      20,100 steps, was 200
+      20,000 items   about 201,000,000 steps
+
+  This change makes 1 line slow on long lists. 3 lines were already slow before.
+```
+
+Lines that were slow already stay out of it. When a slow line runs code you
+changed, benchguard makes a temporary copy of the old version, repeats the same
+calls there, and compares the steps. Your branch and your files aren't touched.
+If nothing but docs or tests changed, it doesn't run at all.
+
+On GitHub it posts one comment on the pull request, and only when there's
+something to say. `npx benchguard init` adds it to the workflow, or add it to
+your own:
+
+```yaml
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # it needs the old version too
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx benchguard scan --since ${{ github.event.pull_request.base.sha }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The old version runs with the packages you have installed now. If it can't run
+that way, benchguard says it couldn't compare, and doesn't comment.
+
+### What it can and can't tell
+
+A finding is a question, not a verdict: if that list never gets long, ignore it.
+The scan never fails your build, and a failing test doesn't stop it. While it
+calls your functions, writing files, starting processes, timers and using the
+network or a database are blocked. For a class, it grows the lists you pass in
+and the ones the object holds, like `this.items`. Async functions are skipped
+for now.
+
+## Fail the build when code gets slower
+
+The scan looks at how work grows. To catch a function that simply got slower,
+give benchguard a benchmark and it compares every change against the last one.
+
 Here's a real two line change. It deletes a line and honestly looks cleaner:
 
 ```diff
@@ -149,84 +248,6 @@ O(n²) and the timer only decides "slower". To keep the timings clean, counting
 happens in a separate run first, so each bench file runs twice. Work inside
 sorting, regular expressions and `...` copies isn't counted, only timed. The
 counting idea comes from [trend-prof](https://doi.org/10.1145/1287624.1287681) (2007).
-
-## No benchmarks? Scan your tests
-
-If your project has tests, there's nothing to write:
-
-```
-npx benchguard scan
-```
-
-It runs your tests, calls the same functions again with longer lists, and names
-the lines whose work grows much faster than the data:
-
-```
-  ✗ lib/schedule.js:64   O(n²)
-      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
-      200 items      20,100 steps
-      20,000 items   about 201,000,000 steps
-```
-
-It works with Jest, Mocha, Jasmine, tape, AVA and `node --test`. Vitest and Bun
-aren't supported yet. Tests written as ES modules need Node 22.15 or newer.
-
-### Only what your pull request made slow
-
-```
-npx benchguard scan --since main
-```
-
-```
-  ✗ lib/schedule.js:64   O(n²)
-      .filter((a, i, all) => all.findIndex((b) => b.appointmentId === a.appointmentId) === i)
-      200 items      20,100 steps, was 200
-      20,000 items   about 201,000,000 steps
-
-  This change makes 1 line slow on long lists. 3 lines were already slow before.
-```
-
-Lines that were slow already stay out of it. When a slow line runs code you
-changed, benchguard makes a temporary copy of the old version, repeats the same
-calls there, and compares the steps. Your branch and your files aren't touched.
-If nothing but docs or tests changed, it doesn't run at all.
-
-On GitHub it posts one comment on the pull request, and only when there's
-something to say. `npx benchguard init` adds it to the workflow, or add it to
-your own:
-
-```yaml
-on: [pull_request]
-permissions:
-  contents: read
-  pull-requests: write
-jobs:
-  scan:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # it needs the old version too
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npx benchguard scan --since ${{ github.event.pull_request.base.sha }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-The old version runs with the packages you have installed now. If it can't run
-that way, benchguard says it couldn't compare, and doesn't comment.
-
-### What it can and can't tell
-
-A finding is a question, not a verdict: if that list never gets long, ignore it.
-The scan never fails your build, and a failing test doesn't stop it. While it
-calls your functions, writing files, starting processes, timers and using the
-network or a database are blocked. For a class, it grows the lists you pass in
-and the ones the object holds, like `this.items`. Async functions are skipped
-for now.
 
 ## Benchmark your own code
 
